@@ -1615,8 +1615,57 @@ function Movement.install(context)
 			humanoid.Health = humanoid.MaxHealth
 		end)
 	end
+	-- Knife Guard: thrown knives fly on a fixed line, so while God Mode is on
+	-- the character sidesteps an incoming knife cleanly and settles right back.
+	local knives = {}
+	local dodge = {offset = nil, backAt = 0}
+	local collection = environment.game:GetService("CollectionService")
+	context.connect(collection:GetInstanceAddedSignal("ThrowingKnife"), function(projectile)
+		table.insert(knives, projectile)
+		if #knives > 24 then table.remove(knives, 1) end
+	end)
 	context.connect(runService.Heartbeat, function()
-		if settings.god.on then protect() end
+		if not settings.god.on then return end
+		protect()
+		local character = context.player.Character
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		if not root or not root.Parent then return end
+		local now = environment.os.clock()
+		if dodge.offset then
+			if now >= dodge.backAt then
+				pcall(function() root.CFrame = root.CFrame - dodge.offset end)
+				dodge.offset = nil
+			end
+			return
+		end
+		if #knives == 0 then return end
+		local origin = root.Position
+		for index = #knives, 1, -1 do
+			local knife = knives[index]
+			if not knife.Parent then
+				table.remove(knives, index)
+				continue
+			end
+			local part = knife:IsA("Model") and (knife:FindFirstChildWhichIsA("BasePart") or knife.PrimaryPart) or knife
+			if not part or not part.Parent then continue end
+			local velocity = part.AssemblyLinearVelocity
+			local speed = velocity.Magnitude
+			if speed < 12 then continue end
+			local delta = origin - part.Position
+			local direction = velocity / speed
+			local ahead = delta:Dot(direction)
+			if ahead <= 2 or ahead > 45 then continue end
+			local miss = delta - direction * ahead
+			if miss.Magnitude > 3.4 then continue end
+			-- Incoming: step aside perpendicular to the flight path.
+			local flat = environment.Vector3.new(direction.X, 0, direction.Z)
+			local side = flat.Magnitude > 0.1 and environment.Vector3.new(-flat.Z, 0, flat.X).Unit
+				or environment.Vector3.new(1, 0, 0)
+			local offset = side * 4.8 + environment.Vector3.new(0, 1.1, 0)
+			pcall(function() root.CFrame = root.CFrame + offset end)
+			dodge.offset, dodge.backAt = offset, now + 0.32
+			break
+		end
 	end)
 	context.connect(context.player.CharacterAdded, function()
 		if settings.god.on then
@@ -1627,7 +1676,7 @@ function Movement.install(context)
 	local godToggle
 	godToggle = section:Toggle({
 		Text = "God Mode", Default = settings.god.on,
-		Tooltip = "You stay visible and keep playing, but your health is always full and death effects are blocked",
+		Tooltip = "You keep playing normally: health is always topped up, death effects are blocked and incoming thrown knives are dodged automatically",
 		Callback = function(enabled)
 			settings.god.on = not not enabled
 			if enabled then
@@ -2046,6 +2095,33 @@ function Movement.installInvisibility(context)
 	local parts, heartbeat, lastReal, renderReal, ghostPosition = {}, nil, nil, nil, nil
 	local groundedOffset, nudging, nudgeUntil, nudgeConnection = false, false, 0, nil
 	local raycastParams, raycastCharacter
+	local votePads, votePadsAt = {}, 0
+
+	-- Map voting only registers a real touch on the pads, so the heartbeat
+	-- needs to know when the player is standing on one.
+	local function collectVotePads()
+		local found = {}
+		pcall(function()
+			local parent = workspace:FindFirstChild("RegularLobby")
+			if not (parent and parent:FindFirstChild("VotePad1")) then
+				parent = nil
+				for _, model in ipairs(workspace:GetChildren()) do
+					if model:IsA("Model") and (model:FindFirstChild("VotePads") or model:FindFirstChild("VotePad1")) then
+						parent = model
+						break
+					end
+				end
+			end
+			if not parent then return end
+			local detectors = parent:FindFirstChild("VotePads") or parent
+			for index = 1, 6 do
+				local pad = parent:FindFirstChild("VotePad" .. index)
+				local detector = detectors:FindFirstChild("Detector" .. index) or pad and pad:FindFirstChild("Pad") or pad
+				if detector and detector:IsA("BasePart") then table.insert(found, detector) end
+			end
+		end)
+		return found
+	end
 
 	local function nudge(duration)
 		nudgeUntil = math.max(nudgeUntil, environment.os.clock() + (duration or 0.5))
@@ -2151,15 +2227,41 @@ function Movement.installInvisibility(context)
 				-- while other players only ever see it buried inside the ground.
 				local real = root.CFrame
 				local floor = workspace:Raycast(real.Position, environment.Vector3.new(0, -60, 0), raycastParams)
-				local offset = floor and -(floor.Distance + 4.2) or -12
-				offset = environment.math.max(offset, -45)
+				local offset = -12
+				if floor then
+					local drop = floor.Distance + 4.2
+					-- Thin slabs (bridges, platforms): probe upwards from below
+					-- to find the underside and tuck the body fully under it, so
+					-- nothing ever pokes out where others can see it.
+					if drop < 14 then
+						local probe = workspace:Raycast(floor.Position - environment.Vector3.new(0, 16, 0),
+							environment.Vector3.new(0, 16, 0), raycastParams)
+						if probe and probe.Position.Y < floor.Position.Y then
+							drop = environment.math.max(drop, real.Position.Y - probe.Position.Y + 3.4)
+						end
+					end
+					offset = -environment.math.min(drop, 45)
+				end
 				if grounded and not moving then
 					groundedOffset = not groundedOffset
 					if groundedOffset then offset += 0.5 end
 				end
 				renderReal, lastReal = real, real
 				info.real, info.realAt = real, environment.os.clock()
-				if (tonumber(globals.__staticInvisPause) or 0) > environment.os.clock() then return end
+				local clock = environment.os.clock()
+				if clock - votePadsAt > 1 then
+					votePadsAt, votePads = clock, collectVotePads()
+				end
+				local onPad = false
+				for _, detector in ipairs(votePads) do
+					local delta = real.Position - detector.Position
+					if delta.X * delta.X + delta.Z * delta.Z < 49 and environment.math.abs(delta.Y) < 12 then
+						onPad = true
+						break
+					end
+				end
+				-- Standing on a vote pad: stay real so the vote registers.
+				if onPad or (tonumber(globals.__staticInvisPause) or 0) > clock then return end
 				root.CFrame = real * environment.CFrame.new(0, offset, 0)
 				ghostPosition, pending = root.Position, true
 			end)
@@ -17639,7 +17741,7 @@ function Translation.create()
 			["God Mode"] = "Бессмертие (GodMode)",
 			["GodMode Button"] = "Кнопка бессмертия",
 			["Pins you back in place when a fling exploit tries to launch you off the map"] = "Возвращает тебя на место, когда читер пытается выкинуть тебя с карты флингом",
-			["You stay visible and keep playing, but your health is always full and death effects are blocked"] = "Тебя видят, ты играешь как обычно, но здоровье всегда полное и эффекты смерти заблокированы",
+			["You keep playing normally: health is always topped up, death effects are blocked and incoming thrown knives are dodged automatically"] = "Играешь как обычно: здоровье всегда полное, эффекты смерти заблокированы, а брошенные ножи автоматически обходятся стороной",
 			["Glow (animated)"] = "Свечение (анимация)",
 			["Glow intensity"] = "Сила свечения",
 			["Glow radius"] = "Радиус свечения",
@@ -17767,6 +17869,8 @@ function Translation.create()
 			["Knife Throw Aimbot"] = "Аимбот броска ножа",
 			["Knife Throw Button"] = "Кнопка броска ножа",
 			["Knife Throw"] = "Бросок ножа",
+			["Lock All Buttons"] = "Заблокировать все кнопки",
+			["Unlock All Buttons"] = "Разблокировать все кнопки",
 			["Knife"] = "Нож",
 			["Lamp brightness"] = "Яркость ламп",
 			["Lamp shadows"] = "Тени от ламп",
@@ -24943,9 +25047,7 @@ function FlingFeature.down(context, state, target, duration, options)
 				root.AssemblyAngularVelocity = vector.new(spin, spin, spin)
 			end
 			if grounded and not movingNow then root.AssemblyLinearVelocity = vector.new(0, -downward, 0) end
-			-- Airborne targets get the same slam: the CFrame glue keeps us in
-			-- contact, so the impulse still transfers even over the void.
-			if not grounded then root.AssemblyLinearVelocity = vector.new(0, -downward, 0) end
+			if not grounded then root.AssemblyLinearVelocity = vector.zero end
 			lastSelf, predicted, predictedAt, filteredAt = root.Position, position, timeNow, timeNow
 			firstPosition = firstPosition or position
 		end)
@@ -24963,9 +25065,9 @@ function FlingFeature.down(context, state, target, duration, options)
 		return ok and hit
 	end
 	local ok, position = pcall(function() return root.Position end)
-	local restore = result ~= "interrupt" and not teleported
-		and not (ok and (position - home.Position).Magnitude > 35 and ground(position))
-		and (ground(home.Position) or not (ok and ground(position)))
+	-- Always come home after a fling: the character snaps back to the exact
+	-- spot it launched from, even when it got dragged away with the victim.
+	local restore = not teleported
 	if result == "interrupt" then
 		-- An interrupted fling snaps home right away: the next fling is waiting.
 		pcall(function()
@@ -25095,19 +25197,14 @@ function FlingFeature.installTouch(context, state)
 		for _, part in character:GetChildren() do
 			if not part:IsA("BasePart") then continue end
 			context.connect(part.Touched, function(hit)
-				if not enabled then return end
+				if not enabled or busy then return end
 				local target = hit and hit:FindFirstAncestorWhichIsA("Model")
 				local player = target and context.players:GetPlayerFromCharacter(target)
 				local fling = rawget(environment.getgenv(), "__staticFlingDown")
 				if not player or player == context.player or type(fling) ~= "function" then return end
-				if busy then
-					-- Cancel the running fling so the very next touch acts instantly.
-					if state and state.interrupt then pcall(state.interrupt) end
-					return
-				end
 				busy = true
 				environment.task.spawn(function()
-					pcall(fling, target, 0.35, {cam = false})
+					pcall(fling, target, 0.4, {cam = false})
 					busy = false
 				end)
 			end)
@@ -47384,7 +47481,9 @@ function StaticApplication.Mobile.action(state, key)
 	if key == "fly" then settings.fly.on = not settings.fly.on; return end
 	if key == "bhop" then settings.bhop = not settings.bhop; return end
 	if key == "autogun" then
-		if type(settings.sheriff) == "table" then settings.sheriff.autoGun = not settings.sheriff.autoGun end
+		-- One-shot, exactly like the shot button: grabs the gun right now.
+		local pickup = globals.__staticPickUpGun
+		if type(pickup) == "function" then pcall(pickup) end
 		return
 	end
 	local toggles = {killall = "KillAll", invis = "Invis", noclip = "Noclip", speed = "Speed", sglitch = "SGlitch", god = "God"}
@@ -47478,8 +47577,23 @@ function StaticApplication.Mobile.refresh(state)
 		button.Position = environment.UDim2.fromOffset(math.clamp(x, 0, math.max(0, viewport.X - size)), math.clamp(y, 0, math.max(0, viewport.Y - size)))
 		button.Size = environment.UDim2.fromOffset(size, size)
 		button.Visible = mobile[item.key] == true
-		button.BackgroundColor3 = style.style == "Glass" and environment.Color3.fromRGB(200, 205, 220) or environment.Color3.fromRGB(28, 28, 32)
-		button.BackgroundTransparency = style.style == "Glass" and 0.65 or 0.15
+		local design = style.style
+		if design == "Glass" then
+			button.BackgroundColor3 = environment.Color3.fromRGB(198, 206, 222)
+			button.BackgroundTransparency = 0.42
+		elseif design == "Compact" then
+			local tokens = context.nova and context.nova.Theme and context.nova.Theme.tokens or nil
+			button.BackgroundColor3 = tokens and tokens.Accent or environment.Color3.fromRGB(28, 28, 32)
+			button.BackgroundTransparency = 0.08
+		else
+			button.BackgroundColor3 = environment.Color3.fromRGB(28, 28, 32)
+			button.BackgroundTransparency = 0.15
+		end
+		local dressing = state.glass and state.glass[item.key]
+		if dressing then
+			dressing.gradient.Enabled = design == "Glass"
+			dressing.rim.Enabled = design == "Glass"
+		end
 		button.TextColor3 = environment.Color3.fromRGB(255, 255, 255)
 		button.Text = item.label .. (style.lock[item.key] and " 🔒" or "")
 	end
@@ -47491,6 +47605,20 @@ function StaticApplication.Mobile.button(state, item)
 	local button = context.create("TextButton", {Name = item.key, Text = item.label, AutoButtonColor = false,
 		Font = environment.Enum.Font.GothamBold, TextSize = 10, BorderSizePixel = 0, Active = true}, state.gui)
 	state.corners[item.key] = context.corner(button, 32)
+	-- Liquid-glass dressing: a soft white sheen gradient plus a bright rim.
+	-- Cheap gradients only, no blur — shown in Glass mode, hidden otherwise.
+	local gradient = context.create("UIGradient", {Rotation = 90, Enabled = false}, button)
+	gradient.Color = environment.ColorSequence.new({
+		environment.ColorSequenceKeypoint.new(0, environment.Color3.fromRGB(255, 255, 255)),
+		environment.ColorSequenceKeypoint.new(0.6, environment.Color3.fromRGB(255, 255, 255)),
+		environment.ColorSequenceKeypoint.new(1, environment.Color3.fromRGB(190, 202, 218))})
+	gradient.Transparency = environment.NumberSequence.new({
+		environment.NumberSequenceKeypoint.new(0, 0.16),
+		environment.NumberSequenceKeypoint.new(0.45, 0.5),
+		environment.NumberSequenceKeypoint.new(1, 0.88)})
+	local rim = context.create("UIStroke", {Thickness = 1.6, Color = environment.Color3.fromRGB(255, 255, 255),
+		Transparency = 0.3, ApplyStrokeMode = environment.Enum.ApplyStrokeMode.Border, Enabled = false}, button)
+	state.glass[item.key] = {gradient = gradient, rim = rim}
 	local current, origin, start, moved, doubleTap, lastTime, lastPosition
 	context.connect(button.InputBegan, function(input)
 		local kind = input.UserInputType
@@ -47500,7 +47628,7 @@ function StaticApplication.Mobile.button(state, item)
 		local point = environment.Vector2.new(input.Position.X, input.Position.Y)
 		doubleTap = context.configuration.uis.dtap == true and lastTime ~= nil and environment.os.clock() - lastTime < 0.33
 			and (point - lastPosition).Magnitude < 48
-		if item.key == "shot" and not doubleTap then StaticApplication.Mobile.action(state, item.key) end
+		if (item.key == "shot" or item.key == "autogun") and not doubleTap then StaticApplication.Mobile.action(state, item.key) end
 	end)
 	context.connect(inputService.InputChanged, function(input)
 		if not current or context.configuration.uis.lock[item.key] then return end
@@ -47530,7 +47658,7 @@ function StaticApplication.Mobile.button(state, item)
 			return
 		end
 		lastTime, lastPosition = environment.os.clock(), environment.Vector2.new(input.Position.X, input.Position.Y)
-		if item.key ~= "shot" then StaticApplication.Mobile.action(state, item.key) end
+		if item.key ~= "shot" and item.key ~= "autogun" then StaticApplication.Mobile.action(state, item.key) end
 	end)
 	return button
 end
@@ -47538,8 +47666,7 @@ end
 function StaticApplication.Mobile.paint(state)
 	local context, environment = state.context, state.context.environment
 	local globals, settings = environment.getgenv(), context.configuration
-	local active = {fly = settings.fly.on == true, bhop = settings.bhop == true,
-		autogun = type(settings.sheriff) == "table" and settings.sheriff.autoGun == true}
+	local active = {fly = settings.fly.on == true, bhop = settings.bhop == true}
 	for key, name in {killall = "KillAll", invis = "Invis", noclip = "Noclip", speed = "Speed", sglitch = "SGlitch", god = "God"} do
 		local get = globals["__staticGet" .. name]
 		if type(get) ~= "function" then continue end
@@ -47550,15 +47677,22 @@ function StaticApplication.Mobile.paint(state)
 	local backpack = context.player:FindFirstChildOfClass("Backpack")
 	for _, item in StaticApplication.Mobile.buttons do
 		local button = state.buttons[item.key]
-		local unavailable = (item.key == "shot" or item.key == "knife") and not (
-			character and character:FindFirstChild(item.key == "shot" and "Gun" or "Knife")
-			or backpack and backpack:FindFirstChild(item.key == "shot" and "Gun" or "Knife"))
+		local wanted = (item.key == "shot" or item.key == "autogun") and "Gun" or "Knife"
+		local unavailable = (item.key == "shot" or item.key == "knife" or item.key == "autogun") and not (
+			character and character:FindFirstChild(wanted)
+			or backpack and backpack:FindFirstChild(wanted))
 		local selected = active[item.key] or state.flinging == item.key
-		local signature = tostring(selected) .. tostring(unavailable) .. tostring(settings.uis.style)
+		local design = settings.uis.style
+		local tokens = context.nova and context.nova.Theme and context.nova.Theme.tokens or nil
+		local idle = design == "Glass" and environment.Color3.fromRGB(198, 206, 222)
+			or design == "Compact" and (tokens and tokens.Accent or environment.Color3.fromRGB(28, 28, 32))
+			or environment.Color3.fromRGB(28, 28, 32)
+		local signature = tostring(selected) .. tostring(unavailable) .. tostring(design) .. tostring(idle)
 		if state.painted[item.key] == signature then continue end
 		state.painted[item.key] = signature
-		button.BackgroundColor3 = selected and environment.Color3.fromRGB(66, 135, 245)
-			or settings.uis.style == "Glass" and environment.Color3.fromRGB(200, 205, 220) or environment.Color3.fromRGB(28, 28, 32)
+		local activeColor = design == "Compact" and environment.Color3.fromRGB(122, 226, 166)
+			or environment.Color3.fromRGB(66, 135, 245)
+		button.BackgroundColor3 = selected and activeColor or idle
 		button.TextTransparency = unavailable and 0.55 or 0
 	end
 
@@ -47568,8 +47702,13 @@ function StaticApplication.Mobile.paint(state)
 	local mult = nova and nova.U and tonumber(nova.U.radiusMult) or 1
 	for _, item in StaticApplication.Mobile.buttons do
 		local corner = state.corners[item.key]
+		local button = state.buttons[item.key]
 		if corner and corner.Parent then
-			local radius = environment.math.floor(32 * mult + 0.5)
+			-- Rounding comes from the slider only: half of the button's current
+			-- size times the multiplier, so resizing never changes how round a
+			-- button looks — only the slider does.
+			local width = button and button.AbsoluteSize.X or 64
+			local radius = environment.math.floor(environment.math.max(width, 12) * 0.5 * mult + 0.5)
 			if corner.CornerRadius.Offset ~= radius then
 				corner.CornerRadius = environment.UDim.new(0, radius)
 			end
@@ -47633,7 +47772,7 @@ function StaticApplication.Mobile.install(context)
 	settings.uis.size = type(settings.uis.size) == "table" and settings.uis.size or {}
 	settings.uis.lock = type(settings.uis.lock) == "table" and settings.uis.lock or {}
 	if settings.uis.style ~= "Static" and settings.uis.style ~= "Glass" and settings.uis.style ~= "Compact" then settings.uis.style = "Static" end
-	local state = {context = context, buttons = {}, painted = {}, corners = {}}
+	local state = {context = context, buttons = {}, painted = {}, corners = {}, glass = {}}
 	local environment, section = context.environment, context.section
 	state.gui = context.create("ScreenGui", {Name = "StaticMobileBtns", ResetOnSpawn = false, IgnoreGuiInset = true,
 		ZIndexBehavior = environment.Enum.ZIndexBehavior.Sibling, DisplayOrder = 9999}, context.parent)
@@ -47661,6 +47800,10 @@ function StaticApplication.Mobile.install(context)
 	section:Button({Text = "Reset UIS Position", Callback = function() table.clear(settings.mobile.pos); StaticApplication.Mobile.refresh(state) end})
 	section:Header("Lock")
 	section:Toggle({Text = "Double Tap Lock", Default = settings.uis.dtap == true, Callback = function(value) settings.uis.dtap = value end})
+	section:Button({Text = "Lock All Buttons", Callback = function()
+		for _, item in StaticApplication.Mobile.buttons do settings.uis.lock[item.key] = true end
+		StaticApplication.Mobile.refresh(state)
+	end})
 	section:Button({Text = "Unlock All Buttons", Callback = function() table.clear(settings.uis.lock); StaticApplication.Mobile.refresh(state) end})
 	StaticApplication.Mobile.hud(state)
 	local globals = environment.getgenv()
