@@ -1618,6 +1618,8 @@ function Movement.install(context)
 	-- against death effects while you keep playing normally.
 	if type(settings.god) ~= "table" then settings.god = {on = false} end
 	local godCharacter, godHumanoid = nil, nil
+	local godHealing = false
+	local godBound = setmetatable({}, {__mode = "k"})
 	local function resolveGod()
 		local character = context.player.Character
 		if character ~= godCharacter then
@@ -1633,15 +1635,17 @@ function Movement.install(context)
 			humanoid.RequiresNeck = false
 			humanoid.BreakJointsOnDeath = false
 		end)
-		if humanoid.Health <= 0 then
-			pcall(function()
-				humanoid.Health = humanoid.MaxHealth
-				humanoid:ChangeState(environment.Enum.HumanoidStateType.GettingUp)
-			end)
-			return
-		end
-		if humanoid.Health < humanoid.MaxHealth then
-			pcall(function() humanoid.Health = humanoid.MaxHealth end)
+		-- Only heal a living humanoid.  Assigning Health after the engine has
+		-- already entered the Dead state is what made Roblox hard-crash when
+		-- the murderer killed us; a dead rig must be left for the game to
+		-- respawn instead of being resurrected mid-death.
+		local health, maxHealth = humanoid.Health, humanoid.MaxHealth
+		if health > 0 and maxHealth > 0 and health < maxHealth and not godHealing then
+			-- HealthChanged fires synchronously; writing Health from inside the
+			-- event without this guard recurses until Roblox crashes.
+			godHealing = true
+			pcall(function() humanoid.Health = maxHealth end)
+			godHealing = false
 		end
 	end
 	-- A knife/MM2 kill calls TakeDamage/Die on our Humanoid through namecall.
@@ -1671,23 +1675,17 @@ function Movement.install(context)
 	end
 	local function bindGod(character)
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		if not humanoid then return end
+		if not humanoid or godBound[humanoid] then return end
+		godBound[humanoid] = true
 		pcall(function()
 			humanoid.RequiresNeck = false
 			humanoid.BreakJointsOnDeath = false
-			humanoid:SetStateEnabled(environment.Enum.HumanoidStateType.Dead, false)
 		end)
 		context.connect(humanoid.HealthChanged, function() if settings.god.on then protect() end end)
 		context.connect(humanoid.Died, function()
-			if not settings.god.on then return end
-			environment.task.defer(function()
-				if settings.god.on and humanoid.Parent then
-					pcall(function()
-						humanoid.Health = humanoid.MaxHealth
-						humanoid:ChangeState(environment.Enum.HumanoidStateType.GettingUp)
-					end)
-				end
-			end)
+			-- Never write Health on a dead Humanoid.  Keep the flag for the
+			-- HUD/status and let MM2 handle the round transition normally.
+			if settings.god.on then globals.__staticGodDiedAt = environment.os.clock() end
 		end)
 		if settings.god.on then protect() end
 	end
@@ -9340,6 +9338,9 @@ function NovaUtility.create(environment, windows, connections, services)
 
 	function utility.corner(parent, radius)
 		local value = environment.typeof(radius) == "UDim" and radius or environment.UDim.new(0, radius or 8)
+		-- Create through utility.new so the corner is registered and follows
+		-- the global Corner Radius multiplier later, instead of staying at the
+		-- hard-coded size it was created with.
 		return utility.new("UICorner", {CornerRadius = value, Parent = parent})
 	end
 
@@ -25356,45 +25357,49 @@ function FlingFeature.kick(context, state, target)
 	local humanoid = target:FindFirstChildOfClass("Humanoid")
 	local root = target:FindFirstChild("HumanoidRootPart")
 	if not humanoid or not root or humanoid.Health <= 0 then return false end
-	-- Walking into a player usually makes us the network owner of their
-	-- assembly.  In that case we can spin their own root and the server accepts
-	-- it: a real fling with no teleport at all.  If we do not own it, report
-	-- false so the caller can fall back to the reliable self-fling.
-	local ownerOk, owner = pcall(function() return root:GetNetworkOwner() end)
-	if not ownerOk or owner ~= context.player then return false end
 	state.kickTargets = state.kickTargets or setmetatable({}, {__mode = "k"})
 	local now = environment.os.clock()
 	if state.kickTargets[target] and now - state.kickTargets[target] < 0.45 then return false end
 	state.kickTargets[target] = now
+	-- Touching another character usually hands us their network assembly for a
+	-- moment.  Ask for it explicitly as well, then launch their root away from
+	-- us and up.  This is what physically pushes them off the map.
+	pcall(function() root:SetNetworkOwner(context.player) end)
 	globals.__staticTouchFlinging, globals.__staticManualFling = true, true
 	local savedStand = true
 	pcall(function() savedStand = humanoid.PlatformStand end)
 	pcall(function() humanoid.PlatformStand = true end)
+	local ourCharacter = context.player.Character
+	local ourRoot = ourCharacter and ourCharacter:FindFirstChild("HumanoidRootPart")
+	local direction = ourRoot and (root.Position - ourRoot.Position) or environment.Vector3.new(0, 0, 1)
+	direction = environment.Vector3.new(direction.X, 0, direction.Z)
+	if direction.Magnitude < 0.1 then direction = environment.Vector3.new(0, 0, 1) end
+	direction = direction.Unit
+	local launch = environment.Vector3.new(direction.X * 420, 700, direction.Z * 420)
 	local movers = {}
 	pcall(function()
-		local angular = environment.Instance.new("BodyAngularVelocity")
-		angular.Name = "StaticTouchFling"
-		angular.AngularVelocity = environment.Vector3.new(0, 70000, 0)
-		angular.MaxTorque = environment.Vector3.new(1e9, 1e9, 1e9)
-		angular.P = 1e9
-		angular.Parent = root
-		table.insert(movers, angular)
 		local linear = environment.Instance.new("BodyVelocity")
 		linear.Name = "StaticTouchFling"
-		linear.Velocity = environment.Vector3.new(0, 22000, 0)
+		linear.Velocity = launch
 		linear.MaxForce = environment.Vector3.new(1e9, 1e9, 1e9)
 		linear.P = 1e9
 		linear.Parent = root
 		table.insert(movers, linear)
+		local angular = environment.Instance.new("BodyAngularVelocity")
+		angular.Name = "StaticTouchFling"
+		angular.AngularVelocity = environment.Vector3.new(25000, 50000, 25000)
+		angular.MaxTorque = environment.Vector3.new(1e9, 1e9, 1e9)
+		angular.P = 1e9
+		angular.Parent = root
+		table.insert(movers, angular)
 	end)
-	-- Spin the victim's root locally for a few frames.  This is what makes the
-	-- fling instant and does not move the attacker at all (no teleport).
 	environment.task.spawn(function()
 		local started = environment.os.clock()
-		while target.Parent and root.Parent and environment.os.clock() - started < 0.42 do
+		while target.Parent and root.Parent and humanoid.Health > 0 and environment.os.clock() - started < 0.7 do
 			pcall(function()
-				root.AssemblyAngularVelocity = environment.Vector3.new(0, 60000, 0)
-				root.CFrame = root.CFrame * environment.CFrame.Angles(0.7, 0.7, 0.7)
+				root.AssemblyLinearVelocity = launch
+				root.AssemblyAngularVelocity = environment.Vector3.new(25000, 50000, 25000)
+				root.CFrame = root.CFrame * environment.CFrame.Angles(0.55, 0.55, 0.55)
 			end)
 			context.runService.Heartbeat:Wait()
 		end
@@ -25418,14 +25423,20 @@ function FlingFeature.installTouch(context, state)
 			if not part:IsA("BasePart") then return end
 			context.connect(part.Touched, function(hit)
 				if not enabled then return end
-				local target = hit and hit:FindFirstAncestorWhichIsA("Model")
-				local player = target and context.players:GetPlayerFromCharacter(target)
+				local player
+				local candidate = hit
+				for _ = 1, 5 do
+					if not candidate then break end
+					candidate = candidate.Parent
+					if candidate and candidate:IsA("Model") then
+						player = context.players:GetPlayerFromCharacter(candidate)
+						if player then break end
+					end
+				end
 				if not player or player == context.player then return end
-				-- Prefer the true no-teleport fling while we own their network
-				-- assembly; fall back to the snap-back physics fling only when
-				-- the server still owns it, so the touch toggle always works.
-				local ok = pcall(FlingFeature.kick, context, state, player)
-				if not ok then pcall(FlingFeature.player, context, state, player) end
+				-- Fling the touched player's own root, not ours: the goal is to
+				-- push them off the map, never to launch the attacker.
+				pcall(FlingFeature.kick, context, state, player)
 			end)
 		end
 		for _, part in character:GetDescendants() do hook(part) end
@@ -30580,65 +30591,106 @@ end
 
 local SHOT_SOUNDS = {
 	{"Off", ""},
-	{"Heavy", "rbxassetid://9120560491"},
-	{"Blaster", "rbxassetid://9114700557"},
-	{"Silence", "rbxassetid://9116353775"},
+	{"Heavy", "rbxassetid://94509752219213"},
+	{"Blaster", "rbxassetid://3205753493"},
+	{"Silence", "rbxassetid://89214508659473"},
 	{"Harvester", "rbxassetid://7808472682"},
-	{"MM2 Sheriff", "rbxassetid://9114729252"},
-	{"MM2 Gun", "rbxassetid://9120560491"},
-	{"MM2 Gun 2", "rbxassetid://9120561607"},
-	{"Desert Eagle", "rbxassetid://9116357355"},
-	{"Deagle", "rbxassetid://9117048600"},
-	{"AWP", "rbxassetid://9114725964"},
-	{"Revolver", "rbxassetid://9116362330"},
-	{"Revolver 2", "rbxassetid://9114701324"},
-	{".357 Magnum", "rbxassetid://9116357621"},
-	{".44 Magnum", "rbxassetid://9114700706"},
-	{"Sniper", "rbxassetid://9119594928"},
-	{"Heavy Sniper", "rbxassetid://9114727430"},
-	{"Glock Silenced", "rbxassetid://9120562421"},
-	{"XPR50 Silenced", "rbxassetid://9117053526"},
-	{"M4A1 Silenced", "rbxassetid://9116357383"},
-	{"Pistol", "rbxassetid://9125620110"},
-	{"Realistic", "rbxassetid://9114701169"},
-	{"Retro", "rbxassetid://9114701378"},
-	{"Laser", "rbxassetid://9120560491"},
-	{"Plasma", "rbxassetid://9114700557"},
-	{"Railgun", "rbxassetid://9114725964"},
-	{"Fortnite", "rbxassetid://9120561607"},
-	{"MLG", "rbxassetid://9116362330"},
-	{"Single Shot", "rbxassetid://9114729252"}
+	{"MM2 Sheriff", "rbxassetid://135424717388240"},
+	{"MM2 Gun", "rbxassetid://76995304113402"},
+	{"MM2 Gun 2", "rbxassetid://111028294465427"},
+	{"Desert Eagle", "rbxassetid://82286818216627"},
+	{"Deagle", "rbxassetid://140361765017655"},
+	{"AWP", "rbxassetid://120989608556423"},
+	{"Revolver", "rbxassetid://115486270266848"},
+	{"Revolver 2", "rbxassetid://120771468205926"},
+	{".357 Magnum", "rbxassetid://6350479847"},
+	{".44 Magnum", "rbxassetid://18918494387"},
+	{"Sniper", "rbxassetid://103104730555203"},
+	{"Heavy Sniper", "rbxassetid://5700090398"},
+	{"Glock Silenced", "rbxassetid://112707321486177"},
+	{"XPR50 Silenced", "rbxassetid://130946834720896"},
+	{"M4A1 Silenced", "rbxassetid://5707240744"},
+	{"Pistol", "rbxassetid://6506930532"},
+	{"Realistic", "rbxassetid://115567133047135"},
+	{"Retro", "rbxassetid://3976061026"},
+	{"Laser", "rbxassetid://4400449399"},
+	{"Plasma", "rbxassetid://1905343596"},
+	{"Railgun", "rbxassetid://133865552007016"},
+	{"Fortnite", "rbxassetid://113797851917516"},
+	{"MLG", "rbxassetid://122180189312589"},
+	{"Water Hose Gun 4", "rbxassetid://9120560491"},
+	{"Gun Drop 2", "rbxassetid://9114700557"},
+	{"Machine Gun Battle 5", "rbxassetid://9116353775"},
+	{"Crossbow Magic Shot", "rbxassetid://7808472682"},
+	{"Gun Single Shots 11", "rbxassetid://9114729252"},
+	{"Water Hose Gun 3", "rbxassetid://9120561607"},
+	{"Machine Gun Bolt 2", "rbxassetid://9116357355"},
+	{"Nail Gun Clicking 2", "rbxassetid://9117048600"},
+	{"Gun Short Bursts 6", "rbxassetid://9114725964"},
+	{"Machine Gun Movement 1", "rbxassetid://9116362330"},
+	{"Gunfire Machine Gun 1", "rbxassetid://9114701324"},
+	{"Machine Gun Bolt 4", "rbxassetid://9116357621"},
+	{"Gun Drop Multiple Hits 3", "rbxassetid://9114700706"},
+	{"Static Zap Gun Shot", "rbxassetid://9119594928"},
+	{"Gun Single Shots 16", "rbxassetid://9114727430"},
+	{"Water Hose Gun 9", "rbxassetid://9120562421"},
+	{"Nail Gun Rapid Fire", "rbxassetid://9117053526"},
+	{"Machine Gun Bolt 3", "rbxassetid://9116357383"},
+	{"Knife Swoosh Gunshot", "rbxassetid://9125620110"},
+	{"Gun Drop Wood 1", "rbxassetid://9114701169"},
+	{"Gun Drop Wood 3", "rbxassetid://9114701378"}
 }
 
 local KILL_SOUNDS = {
 	{"Off", ""},
-	{"Respectful", "rbxassetid://9125672726"},
-	{"enrike", "rbxassetid://9125869504"},
-	{"Mahito", "rbxassetid://9114224675"},
-	{"CS:GO Headshot", "rbxassetid://9113225986"},
-	{"CS:GO Headshot 2", "rbxassetid://9125404320"},
-	{"CS:GO Headshot 3", "rbxassetid://9125703162"},
-	{"MLG Hitmarker", "rbxassetid://9120888980"},
-	{"CoD Hitmarker", "rbxassetid://9116394545"},
-	{"Minecraft Hit", "rbxassetid://9116395089"},
-	{"Gamesense", "rbxassetid://9119072660"},
-	{"Quake Hit", "rbxassetid://9118617342"},
-	{"Head Hitmarker", "rbxassetid://9125702439"},
-	{"Minecraft XP", "rbxassetid://9116673678"},
-	{"Bonk", "rbxassetid://9126267420"},
-	{"TF2 Bonk", "rbxassetid://9116524438"},
-	{"Vine Boom", "rbxassetid://9120057087"},
-	{"Windows Ding", "rbxassetid://9120885468"},
-	{"Ding", "rbxassetid://9119319842"},
-	{"Bow Ding", "rbxassetid://9118598279"},
-	{"TF2 Kill", "rbxassetid://9120918417"},
-	{"Among Us", "rbxassetid://9120705982"},
-	{"MM2 Knife Kill", "rbxassetid://9125672726"},
-	{"OOF", "rbxassetid://79348298352567"},
-	{"CS:GO Death", "rbxassetid://9113225986"},
-	{"Level Up", "rbxassetid://9125404320"},
-	{"Madness Headshot", "rbxassetid://9125703162"},
-	{"Kill Confirmed", "rbxassetid://9120888980"}
+	{"Respectful", "rbxassetid://127793374596820"},
+	{"enrike", "rbxassetid://111135055793821"},
+	{"Mahito", "rbxassetid://17774376295"},
+	{"CS:GO Headshot", "rbxassetid://133002449941130"},
+	{"CS:GO Headshot 2", "rbxassetid://132110078840319"},
+	{"CS:GO Headshot 3", "rbxassetid://118849595584555"},
+	{"MLG Hitmarker", "rbxassetid://121351852050830"},
+	{"CoD Hitmarker", "rbxassetid://138832207290954"},
+	{"Minecraft Hit", "rbxassetid://127091812835195"},
+	{"Gamesense", "rbxassetid://4817809188"},
+	{"Quake Hit", "rbxassetid://1455817260"},
+	{"Head Hitmarker", "rbxassetid://17724154662"},
+	{"Minecraft XP", "rbxassetid://101023147710668"},
+	{"Bonk", "rbxassetid://137041944943141"},
+	{"TF2 Bonk", "rbxassetid://124963990860864"},
+	{"Vine Boom", "rbxassetid://139557908315922"},
+	{"Windows Ding", "rbxassetid://128418218662188"},
+	{"Ding", "rbxassetid://123582256549202"},
+	{"Bow Ding", "rbxassetid://135478009117226"},
+	{"TF2 Kill", "rbxassetid://124543461907751"},
+	{"Among Us", "rbxassetid://130456049552264"},
+	{"MM2 Knife Kill", "rbxassetid://97347330766907"},
+	{"CS:GO Death", "rbxassetid://136190901657944"},
+	{"Level Up", "rbxassetid://112485797063762"},
+	{"Madness Headshot", "rbxassetid://7849569525"},
+	{"Kill Confirmed", "rbxassetid://127053529664678"},
+	{"Sledgehammer Impact", "rbxassetid://9125672726"},
+	{"Rock Crack", "rbxassetid://9125869504"},
+	{"Earthquake Explosion", "rbxassetid://9114224675"},
+	{"Axe Thud", "rbxassetid://9113225986"},
+	{"Deep Boom", "rbxassetid://9125404320"},
+	{"Mud Splash", "rbxassetid://9125703162"},
+	{"Wood Fence Hit", "rbxassetid://9120888980"},
+	{"Magic Chime 1", "rbxassetid://9116394545"},
+	{"Magic Chime 4", "rbxassetid://9116395089"},
+	{"Shield Clang", "rbxassetid://9119072660"},
+	{"Rock Scrape", "rbxassetid://9118617342"},
+	{"Water Splash", "rbxassetid://9125702439"},
+	{"Metal Clunk", "rbxassetid://9116673678"},
+	{"Wood Beam Thud", "rbxassetid://9126267420"},
+	{"Metal Box Clang", "rbxassetid://9116524438"},
+	{"Time Warp Boom", "rbxassetid://9120057087"},
+	{"Wood Beam Knock 7", "rbxassetid://9120885468"},
+	{"Soccer Bounce", "rbxassetid://9119319842"},
+	{"Rock Dirt", "rbxassetid://9118598279"},
+	{"Wood Door Knock", "rbxassetid://9120918417"},
+	{"Whoosh Explosion", "rbxassetid://9120705982"},
+	{"OOF", "rbxassetid://79348298352567"}
 }
 
 local LOCAL_SOUNDS = {
@@ -30918,9 +30970,13 @@ local GAME_SOUND_LIBRARY = {
 		{"Sword Draw", "rbxassetid://9119742466"}, {"Riser", "rbxassetid://9125805579"},
 		{"8-Bit Riser", "rbxassetid://16480578169"}, {"Cymbal", "rbxassetid://9113966034", 3},
 		{"Party Horn", "rbxassetid://9117240379"}},
-	finish = {{"Cry For Me", "rbxassetid://1836013870"}, {"Sukuna Domain", "rbxassetid://1836013881"}, {"Mystery Track", "rbxassetid://1836013895"},
-		{"Chinese Rap Meme", "rbxassetid://1836013896"}, {"Loud Phonk", "rbxassetid://1836013861"}, {"Loud Phonk LOL", "rbxassetid://1836013838"},
-		{"Nya Anime", "rbxassetid://1836013831"}},
+	finish = {{"Cry For Me", "~vic_cryforme"}, {"Sukuna Domain", "~vic_sukuna"}, {"Mystery Track", "~vic_mystery"},
+		{"Chinese Rap Meme", "~vic_chineserap"}, {"Loud Phonk", "~vic_phonk"}, {"Loud Phonk LOL", "~vic_phonklol"},
+		{"Nya Anime", "~vic_nya"},
+		{"Warmhearted New Year's Eve", "rbxassetid://1836013870"}, {"Uplifting New Year's Eve", "rbxassetid://1836013881"},
+		{"New Year's Eve Dream", "rbxassetid://1836013895"}, {"Uplifting New Year's Eve (Instrumental)", "rbxassetid://1836013896"},
+		{"Fast Paced Halloween", "rbxassetid://1836013861"}, {"Halloween Horrors Waltz", "rbxassetid://1836013838"},
+		{"Bouncing Halloween", "rbxassetid://1836013831"}},
 }
 
 local GAME_WIN_RESULTS = {
@@ -31018,6 +31074,10 @@ function GameSounds.refresh(state)
 end
 
 function GameSounds.playOwn(state, asset, preview, original, choice, wonAt)
+	-- Kill the stock MM2 track before loading the selected one.  Previously the
+	-- original kept playing while the custom asset downloaded, which is the
+	-- split-second MM2 music leak after a round.
+	if not preview and original then pcall(function() original:Stop() end) end
 	local file = asset
 	asset = GameSounds.asset(state, file)
 	if type(asset) ~= "string" or asset == "" then
@@ -31052,8 +31112,26 @@ function GameSounds.playOwn(state, asset, preview, original, choice, wonAt)
 	sound.Ended:Once(destroy)
 	local ok = pcall(function() sound:Play() end)
 	if not ok then destroy(); return nil end
-	if original then original:Stop() end
-	environment.task.delay(math.max(sound.TimeLength + 2, 10), destroy)
+	if original then pcall(function() original:Stop() end) end
+	-- Keep every stock music source silent for the whole custom victory track:
+	-- MM2 restarts its own music on round end and after a short delay.
+	environment.task.spawn(function()
+		local deadline = environment.os.clock() + 8
+		while state[slot] == sound and environment.os.clock() < deadline do
+			for _, other in ipairs(soundService:GetDescendants()) do
+				if other ~= sound and other:IsA("Sound") and other.IsPlaying then
+					local group = other.SoundGroup
+					if other == original or (group and group.Name == "Music") then
+						pcall(function() other:Stop() end)
+					end
+				end
+			end
+			environment.task.wait(0.15)
+		end
+	end)
+	-- A victory jingle is capped at eight seconds no matter how long the asset
+	-- is, so the menu loop / next round is never drowned out.
+	environment.task.delay(8, destroy)
 	return sound
 end
 
@@ -32575,6 +32653,13 @@ function WeaponSkins.spawn(state, key, amount)
 	pcall(function() state.inventoryChanged:Fire("Weapons", key, owned[key]) end)
 end
 
+function WeaponSkins.categoryField(item)
+	for _, field in ipairs({"Category", "Section", "Season", "Collection", "Event", "Year"}) do
+		if item and item[field] ~= nil then return field end
+	end
+	return "Category"
+end
+
 function WeaponSkins.rebuildInventory(state)
 	-- Force the real inventory UI to regenerate from profile.Weapons.Owned so
 	-- injected skins appear in the correct Weapons subsection immediately.
@@ -32582,6 +32667,21 @@ function WeaponSkins.rebuildInventory(state)
 	local inventory = changer and changer.inventory
 	if not inventory then return end
 	local globals = state.context.environment.getgenv()
+	-- Server inventory sync can overwrite Owned at any moment.  Re-add every
+	-- locally injected skin here so closing the Changer never removes it.
+	if state.addMarked and next(state.injected or {}) then
+		local owned = state.profile.Weapons.Owned
+		local spawned = type(globals.__staticSpawned) == "table" and globals.__staticSpawned or {}
+		for key in state.injected do
+			local item = state.weapons and state.weapons[key]
+			if item and state.injectCategory then item[WeaponSkins.categoryField(item)] = state.injectCategory end
+			if not owned[key] or owned[key] < 1 then
+				spawned[key] = 0
+				globals.__staticSpawned = spawned
+				WeaponSkins.spawn(state, key, 1)
+			end
+		end
+	end
 	local originals = globals.__staticInvOrig
 	if type(originals) ~= "table" or originals.mod ~= inventory then return end
 	local rebuilt = pcall(originals.gi)
@@ -32595,17 +32695,26 @@ end
 function WeaponSkins.inject(state, key, enabled)
 	if not state.ready or not state.weapons or not state.weapons[key] then return false end
 	state.injected = type(state.injected) == "table" and state.injected or {}
+	state.injectOriginal = type(state.injectOriginal) == "table" and state.injectOriginal or {}
 	local owned = state.profile.Weapons.Owned
 	local globals = state.context.environment.getgenv()
 	local spawned = type(globals.__staticSpawned) == "table" and globals.__staticSpawned or {}
 	local real = state.realOwned and state.realOwned[key] == true
+	local item = state.weapons[key]
 	if enabled then
-		if not state.injected[key] then
-			state.injected[key] = true
-			if not owned[key] or owned[key] < 1 then
-				WeaponSkins.spawn(state, key, 1)
-				spawned = globals.__staticSpawned
+		state.injected[key] = true
+		if item and state.injectCategory then
+			local field = WeaponSkins.categoryField(item)
+			if state.injectOriginal[key] == nil then
+				state.injectOriginal[key] = {field = field, set = item[field] ~= nil, value = item[field]}
 			end
+			item[field] = state.injectCategory
+		end
+		if not owned[key] or owned[key] < 1 then
+			spawned[key] = 0
+			globals.__staticSpawned = spawned
+			WeaponSkins.spawn(state, key, 1)
+			spawned = globals.__staticSpawned
 		end
 	else
 		if state.injected[key] then
@@ -32616,7 +32725,12 @@ function WeaponSkins.inject(state, key, enabled)
 				owned[key] = left > 0 and left or nil
 			end
 			spawned[key] = nil
-			local item = state.weapons[key]
+			local original = state.injectOriginal[key]
+			if item and original then
+				local field = original.field or WeaponSkins.categoryField(item)
+				item[field] = original.set and original.value or nil
+			end
+			state.injectOriginal[key] = nil
 			local kind = item and item.ItemType
 			if kind and state.profile.Weapons.Equipped[kind] == key and not real then
 				WeaponSkins.resetSlot(state, kind)
@@ -32660,6 +32774,9 @@ function WeaponSkins.setEnabled(state, enabled)
 	if not state.enabled then
 		for kind in state.displays do WeaponSkins.clearDisplay(state, kind) end
 		for tool in state.tools do WeaponSkins.clearTool(state, tool) end
+		-- Hide only the Changer page.  Locally injected skins stay in the real
+		-- inventory, so rebuild from profile after the Changer is gone.
+		if state.addMarked then pcall(WeaponSkins.rebuildInventory, state) end
 		if state.remoteClearAll then state.remoteClearAll() end
 		return
 	end
@@ -32787,7 +32904,7 @@ function WeaponSkins.controls(state)
 	local section = state.context.section
 	section:Section({Text = "Weapon Skins"})
 	section:Toggle({Text = "Weapon Skin Changer", Default = true, Callback = function(value) WeaponSkins.setEnabled(state, value) end})
-	section:Toggle({Text = "Add marked skins to inventory", Default = false, Callback = function(value)
+	section:Toggle({Text = "Добавить зазначенные скины в инвентарь", Default = false, Callback = function(value)
 		state.addMarked = value == true
 		state.injectBatch = true
 		if state.addMarked then
@@ -32800,21 +32917,17 @@ function WeaponSkins.controls(state)
 		state.injectBatch = false
 		WeaponSkins.rebuildInventory(state)
 	end})
-	section:Toggle({Text = "Show marked skins locally", Default = false, Callback = function(value)
-		state.showMarked = value == true
-		WeaponSkins.updateMarked(state)
-	end})
-	section:Dropdown({Text = "Marked skins category", Default = "All", NoSave = true, Options = {
-		{code = "All", label = "All"}, {code = "Season 1", label = "Season 1"}, {code = "Classic", label = "Classic"},
-		{code = "Holiday", label = "Holiday"}, {code = "Custom skins", label = "Custom skins"},
-		{code = "Unclassified skins", label = "Unclassified skins"},
+	section:Dropdown({Text = "Раздел скинов", Default = state.injectCategory or "Season 1", Options = {
+		{code = "Season 1", label = "Сезон 1"}, {code = "Classic", label = "Классический"},
+		{code = "Halloween", label = "Хэллоуин"}, {code = "Christmas", label = "Рождество"},
 	}, Callback = function(value)
-		state.markedCategory = value or "All"
-		WeaponSkins.updateMarked(state)
+		state.injectCategory = value or "Season 1"
+		for key in state.injected or {} do
+			local item = state.weapons and state.weapons[key]
+			if item then item[WeaponSkins.categoryField(item)] = state.injectCategory end
+		end
+		if state.addMarked then WeaponSkins.rebuildInventory(state) end
 	end})
-	state.markedCatalog = section:Dropdown({Text = "Marked skins (local list)", Default = "", NoSave = true,
-		TranslateOptions = false, Options = {}})
-	WeaponSkins.updateMarked(state)
 	section:Toggle({Text = "Knife On Belt", Default = false, Callback = function(value)
 		state.knifeBelt = not not value
 		WeaponSkins.clearDisplay(state, "Knife")
@@ -33786,6 +33899,7 @@ function WeaponSkins.install(context)
 		model = {context = context, meshes = {}, loading = {}}}
 	state.marked, state.markedCategory, state.showMarked = {}, "All", false
 	state.injected, state.addMarked = {}, false
+	state.injectCategory, state.injectOriginal = "Season 1", {}
 	pcall(function()
 		local file = "StaticHub/mm2_marked_visual.json"
 		if not environment.isfile(file) then return end
@@ -33925,8 +34039,8 @@ function GameEffects.unlock(state)
 	local profile = state.profile
 	if not profile or not profile.Effects or #(state.keys or {}) == 0 then return false end
 	-- InventoryDataChanged is a RemoteEvent on live servers and a BindableEvent
-	-- in some game builds.  Firing the wrong one is silently a no-op, which is
-	-- why unlocks used to look applied only locally.
+	-- in some builds.  Firing the wrong one is silently a no-op, which is why
+	-- unlocks used to look applied only locally.
 	local function fire(signal, ...)
 		if not signal then return end
 		if signal:IsA("RemoteEvent") then
@@ -33935,16 +34049,80 @@ function GameEffects.unlock(state)
 			pcall(signal.Fire, signal, ...)
 		end
 	end
-	local ok = pcall(function()
-		profile.Effects.Owned = table.clone(state.keys)
-		local inventory = state.context.storage.Remotes.Inventory
-		local changed = inventory:FindFirstChild("InventoryDataChanged")
+	local ok, changed = pcall(function()
+		-- Preserve the shape the profile already uses: the live game keeps
+		-- Effects.Owned as a name dictionary, while a few builds use an array.
+		-- Mixing both shapes makes their inventory loop choke on metadata keys.
+		local template = profile.Effects.Owned
+		local arrayMode = type(template) == "table" and template[1] ~= nil
+		if type(template) ~= "table" or next(template) == nil then
+			local weaponOwned = profile.Weapons and profile.Weapons.Owned
+			arrayMode = type(weaponOwned) == "table" and weaponOwned[1] ~= nil
+		end
+		local owned = {}
+		if arrayMode then
+			for index, name in ipairs(state.keys) do owned[index] = name end
+		else
+			for _, name in ipairs(state.keys) do owned[name] = true end
+		end
+		profile.Effects.Owned = owned
+		local remotes = state.context.storage:FindFirstChild("Remotes")
+		local inventory = remotes and remotes:FindFirstChild("Inventory")
+		local changed = inventory and (inventory:FindFirstChild("InventoryDataChanged", true)
+			or state.context.storage:FindFirstChild("InventoryDataChanged", true))
 		fire(changed, "Effects")
 		fire(changed)
-		local profileChanged = inventory:FindFirstChild("ProfileDataChanged")
+		local profileChanged = inventory and (inventory:FindFirstChild("ProfileDataChanged", true)
+			or state.context.storage:FindFirstChild("ProfileDataChanged", true))
 		fire(profileChanged)
+		return changed
 	end)
+	state.changedRemote = changed
 	return ok
+end
+
+function GameEffects.refreshInventory(state)
+	local environment = state.context.environment
+	local globals = environment.getgenv()
+	local originals = globals.__staticInvOrig
+	if type(originals) ~= "table" or not originals.mod then return end
+	pcall(originals.gi, state.context.player)
+	pcall(originals.ui, state.context.player, originals.mod.MyInventory)
+end
+
+function GameEffects.collectKeys(state)
+	local environment = state.context.environment
+	state.keys = state.keys or {}
+	local seen = {}
+	for _, key in ipairs(state.keys) do seen[key] = true end
+	local function add(value)
+		if type(value) ~= "string" or value == "" or seen[value] then return end
+		seen[value] = true
+		table.insert(state.keys, value)
+	end
+	pcall(function()
+		local storage = state.context.storage
+		local database = storage:FindFirstChild("Database")
+		local sync = database and database:FindFirstChild("Sync") or storage:FindFirstChild("Sync", true)
+		local effects = sync and environment.require(sync).Effects
+		if not effects then return end
+		local function walk(tbl, depth)
+			if type(tbl) ~= "table" or depth > 2 then return end
+			for key, entry in pairs(tbl) do
+				if type(key) == "string" then add(key) end
+				if type(entry) == "table" then
+					if type(entry.Name) == "string" then add(entry.Name) end
+					if type(entry[1]) == "string" then add(entry[1]) end
+					walk(entry, depth + 1)
+				end
+			end
+			for _, value in ipairs(tbl) do
+				if type(value) == "string" then add(value) end
+			end
+		end
+		walk(effects, 0)
+	end)
+	return #state.keys
 end
 
 function GameEffects.installUnlock(state)
@@ -33952,53 +34130,49 @@ function GameEffects.installUnlock(state)
 	state.keys, state.unlockEnabled, state.profile = {}, false, nil
 	pcall(function()
 		state.profile = environment.require(state.context.storage.Modules.ProfileData)
-		local effects = environment.require(state.context.storage.Database.Sync).Effects
-		for key, entry in effects do
-			if type(entry) == "table" then table.insert(state.keys, tostring(key)) end
-		end
+		GameEffects.collectKeys(state)
 	end)
 	state.context.section:Toggle({Text = "Give all effects", Default = false, Callback = function(value)
 		state.unlockEnabled = value == true
 		if not state.unlockEnabled then return end
 		-- Own every effect in the real game profile.  The game then applies the
 		-- equipped death / holding / idle effects server-side like normal.
-		GameEffects.unlock(state)
+		if not state.profile then
+			pcall(function() state.profile = environment.require(state.context.storage.Modules.ProfileData) end)
+		end
+		if #state.keys == 0 then GameEffects.collectKeys(state) end
+		local ok = GameEffects.unlock(state)
+		if ok and not state.refreshed then
+			state.refreshed = true
+			pcall(GameEffects.refreshInventory, state)
+		end
+		if not ok then pcall(function()
+			state.context.window:Notify({Title = "Effects", Text = "Effect data is not loaded yet, retrying...", Kind = "warning", Duration = 3})
+		end) else pcall(function()
+			state.context.window:Notify({Title = "Effects", Text = "All effects unlocked in the real inventory", Kind = "success", Duration = 3})
+		end) end
 		if state.unlockLoop then return end
 		state.unlockLoop = state.context.connect(state.context.runService.Heartbeat, function()
 			if not state.unlockEnabled then return end
 			local now = environment.os.clock()
 			if now - (state.unlockedAt or 0) < 3 then return end
 			state.unlockedAt = now
+			if not state.profile then
+				pcall(function() state.profile = environment.require(state.context.storage.Modules.ProfileData) end)
+			end
+			if #state.keys == 0 then GameEffects.collectKeys(state) end
 			GameEffects.unlock(state)
 		end)
 	end})
 end
 
 function GameEffects.install(context)
-	local state = {context = context, attached = {}, current = "Off", alive = true, elapsed = 0,
-		presets = {Frost = {155, 231, 255}, Ember = {255, 121, 64}, Violet = {200, 126, 255}}}
+	local state = {context = context, alive = true, keys = {}}
 	context.section:Header("Knife Effects")
 	GameEffects.installUnlock(state)
-	context.section:Dropdown({Text = "Local knife effect", Default = "Off", Options = {
-		{code = "Off", label = "Off"}, {code = "Frost", label = "Frost glimmer"},
-		{code = "Ember", label = "Embers"}, {code = "Violet", label = "Violet aura"},
-	}, Callback = function(value)
-		if not state.alive then return end
-		for part, emitter in state.attached do emitter:Destroy(); state.attached[part] = nil end
-		state.current = value or "Off"
-		GameEffects.applyLocal(state)
-	end})
-	local connection = context.connect(context.runService.Heartbeat, function(dt)
-		if not state.alive or state.current == "Off" then return end
-		state.elapsed += dt
-		if state.elapsed < 0.25 then return end
-		state.elapsed = 0
-		GameEffects.applyLocal(state)
-	end)
+	context.section:Note({Text = "Разблокирует все реальные эффекты в игровом инвентаре. Выбери нужный эффект в обычном меню Effects — он будет виден с ножом, на поясе/за спиной и при убийстве."})
 	return state, function()
 		state.alive = false
-		if connection then connection:Disconnect() end
-		for part, emitter in state.attached do emitter:Destroy(); state.attached[part] = nil end
 	end
 end
 
@@ -48294,11 +48468,28 @@ function StaticApplication.Mobile.refresh(state)
 		local dressing = state.glass and state.glass[item.key]
 		if dressing then
 			dressing.gradient.Enabled = design == "Glass"
-			dressing.rim.Enabled = design == "Glass"
+			dressing.rim.Enabled = true
+			dressing.rim.Color = StaticApplication.Mobile.outlineColor(button.BackgroundColor3, environment)
+			dressing.rim.Transparency = 0.12
 		end
 		button.TextColor3 = environment.Color3.fromRGB(255, 255, 255)
 		button.Text = item.label .. (style.lock[item.key] and " 🔒" or "")
 	end
+end
+
+function StaticApplication.Mobile.highlight(settings, environment)
+	local glow = settings.uis.glow or {}
+	local r = math.clamp(tonumber(glow.r) or 66, 0, 255)
+	local g = math.clamp(tonumber(glow.g) or 135, 0, 255)
+	local b = math.clamp(tonumber(glow.b) or 245, 0, 255)
+	return environment.Color3.fromRGB(r, g, b)
+end
+
+function StaticApplication.Mobile.outlineColor(color, environment)
+	local r = math.floor(math.clamp(color.R * 0.52, 0, 255) + 0.5)
+	local g = math.floor(math.clamp(color.G * 0.52, 0, 255) + 0.5)
+	local b = math.floor(math.clamp(color.B * 0.52, 0, 255) + 0.5)
+	return environment.Color3.fromRGB(r, g, b)
 end
 
 function StaticApplication.Mobile.button(state, item)
@@ -48306,7 +48497,10 @@ function StaticApplication.Mobile.button(state, item)
 	local inputService = context.inputService
 	local button = context.create("TextButton", {Name = item.key, Text = item.label, AutoButtonColor = false,
 		Font = environment.Enum.Font.GothamBold, TextSize = 10, BorderSizePixel = 0, Active = true}, state.gui)
-	state.corners[item.key] = context.corner(button, 32)
+	-- The global corner-radius setting multiplies this fixed base.  It is not
+	-- derived from the button size, so resizing a button never changes how
+	-- round its corners look.
+	state.corners[item.key] = context.create("UICorner", {CornerRadius = environment.UDim.new(0, 9)}, button)
 	-- Liquid-glass dressing: a soft white sheen gradient plus a bright rim.
 	-- Cheap gradients only, no blur — shown in Glass mode, hidden otherwise.
 	local gradient = context.create("UIGradient", {Rotation = 90, Enabled = false}, button)
@@ -48318,8 +48512,8 @@ function StaticApplication.Mobile.button(state, item)
 		environment.NumberSequenceKeypoint.new(0, 0.16),
 		environment.NumberSequenceKeypoint.new(0.45, 0.5),
 		environment.NumberSequenceKeypoint.new(1, 0.88)})
-	local rim = context.create("UIStroke", {Thickness = 1.6, Color = environment.Color3.fromRGB(255, 255, 255),
-		Transparency = 0.3, ApplyStrokeMode = environment.Enum.ApplyStrokeMode.Border, Enabled = false}, button)
+	local rim = context.create("UIStroke", {Thickness = 1.4, Color = environment.Color3.fromRGB(16, 16, 18),
+		Transparency = 0.12, ApplyStrokeMode = environment.Enum.ApplyStrokeMode.Border, Enabled = true}, button)
 	state.glass[item.key] = {gradient = gradient, rim = rim}
 	local current, origin, start, moved, doubleTap, lastTime, lastPosition
 	context.connect(button.InputBegan, function(input)
@@ -48327,6 +48521,7 @@ function StaticApplication.Mobile.button(state, item)
 		if kind ~= environment.Enum.UserInputType.Touch and kind ~= environment.Enum.UserInputType.MouseButton1 then return end
 		if current then return end
 		current, origin, start, moved = input, input.Position, button.Position, false
+		state.flash[item.key] = environment.os.clock() + 0.35
 		local point = environment.Vector2.new(input.Position.X, input.Position.Y)
 		doubleTap = context.configuration.uis.dtap == true and lastTime ~= nil and environment.os.clock() - lastTime < 0.33
 			and (point - lastPosition).Magnitude < 48
@@ -48360,6 +48555,7 @@ function StaticApplication.Mobile.button(state, item)
 			return
 		end
 		lastTime, lastPosition = environment.os.clock(), environment.Vector2.new(input.Position.X, input.Position.Y)
+		state.flash[item.key] = environment.os.clock() + 0.35
 		if item.key ~= "shot" and item.key ~= "autogun" then StaticApplication.Mobile.action(state, item.key) end
 	end)
 	return button
@@ -48387,36 +48583,22 @@ function StaticApplication.Mobile.paint(state)
 			character and character:FindFirstChild(wanted)
 			or backpack and backpack:FindFirstChild(wanted))
 		local selected = active[item.key] or state.flinging == item.key
+		local flash = (tonumber(state.flash[item.key]) or 0) > environment.os.clock()
 		local design = settings.uis.style
 		local tokens = context.nova and context.nova.Theme and context.nova.Theme.tokens or nil
 		local idle = design == "Glass" and environment.Color3.fromRGB(198, 206, 222)
 			or design == "Compact" and (tokens and tokens.Accent or environment.Color3.fromRGB(28, 28, 32))
 			or environment.Color3.fromRGB(28, 28, 32)
-		local signature = tostring(selected) .. tostring(unavailable) .. tostring(design) .. tostring(idle)
+		local signature = tostring(selected) .. tostring(unavailable) .. tostring(design) .. tostring(idle) .. tostring(flash)
 		if state.painted[item.key] == signature then continue end
 		state.painted[item.key] = signature
-		local activeColor = design == "Compact" and environment.Color3.fromRGB(122, 226, 166)
-			or environment.Color3.fromRGB(66, 135, 245)
-		button.BackgroundColor3 = selected and activeColor or idle
+		local activeColor = StaticApplication.Mobile.highlight(settings, environment)
+		local color = (selected or flash) and activeColor or idle
+		button.BackgroundColor3 = color
 		button.TextTransparency = unavailable and 0.55 or 0
-	end
-
-	-- The corner-radius slider from Settings -> UI restyles these buttons too:
-	-- the same multiplier that rounds the menu and sections rounds every button.
-	local nova = context.nova
-	local mult = nova and nova.U and tonumber(nova.U.radiusMult) or 1
-	for _, item in StaticApplication.Mobile.buttons do
-		local corner = state.corners[item.key]
-		local button = state.buttons[item.key]
-		if corner and corner.Parent then
-			-- Rounding comes from the slider only: half of the button's current
-			-- size times the multiplier, so resizing never changes how round a
-			-- button looks — only the slider does.
-			local width = button and button.AbsoluteSize.X or 64
-			local radius = environment.math.floor(environment.math.max(width, 12) * 0.5 * mult + 0.5)
-			if corner.CornerRadius.Offset ~= radius then
-				corner.CornerRadius = environment.UDim.new(0, radius)
-			end
+		local dressing = state.glass and state.glass[item.key]
+		if dressing and dressing.rim then
+			dressing.rim.Color = StaticApplication.Mobile.outlineColor(color, environment)
 		end
 	end
 end
@@ -48489,7 +48671,8 @@ function StaticApplication.Mobile.install(context)
 	settings.uis.size = type(settings.uis.size) == "table" and settings.uis.size or {}
 	settings.uis.lock = type(settings.uis.lock) == "table" and settings.uis.lock or {}
 	if settings.uis.style ~= "Static" and settings.uis.style ~= "Glass" and settings.uis.style ~= "Compact" then settings.uis.style = "Static" end
-	local state = {context = context, buttons = {}, painted = {}, corners = {}, glass = {}}
+	if type(settings.uis.glow) ~= "table" then settings.uis.glow = {r = 66, g = 135, b = 245} end
+	local state = {context = context, buttons = {}, painted = {}, corners = {}, glass = {}, flash = {}}
 	local environment, section = context.environment, context.section
 	state.gui = context.create("ScreenGui", {Name = "StaticMobileBtns", ResetOnSpawn = false, IgnoreGuiInset = true,
 		ZIndexBehavior = environment.Enum.ZIndexBehavior.Sibling, DisplayOrder = 9999}, context.parent)
@@ -48513,27 +48696,15 @@ function StaticApplication.Mobile.install(context)
 				end})
 		end})
 	end
-	-- Every remaining Player toggle is reachable here too, so phone users do
-	-- not have to switch to the Player tab for the secondary movement options.
-	section:Header("Player")
-	local globals = environment.getgenv()
-	for _, item in {{"Jump Power", "JumpPower", false}, {"Wall Hop", "WallHop", false},
-		{"Gravity", "Gravity", false}, {"Hip Height", "HipHeight", false},
-		{"Fake Korblox", "FakeKorblox", false}, {"Fake Headless", "FakeHeadless", false}} do
-		local get, set = globals["__staticGet" .. item[2]], globals["__staticSet" .. item[2]]
-		section:Toggle({Text = item[1], Default = type(get) == "function" and get() == true or item[3],
-			Callback = function(value)
-				if type(set) == "function" then pcall(set, value == true) end
-			end})
-	end
-	section:Toggle({Text = "Anti AFK", Default = context.defaults.afk.on,
-		Callback = function(value)
-			settings.afk = type(settings.afk) == "table" and settings.afk or {}
-			settings.afk.on = value == true
-		end})
 	section:Button({Text = "Reset UIS Position", Callback = function() table.clear(settings.mobile.pos); StaticApplication.Mobile.refresh(state) end})
 	section:Header("Lock")
 	section:Toggle({Text = "Double Tap Lock", Default = settings.uis.dtap == true, Callback = function(value) settings.uis.dtap = value end})
+	section:Colorpicker({Text = "Button Highlight Color", Default = StaticApplication.Mobile.highlight(settings, environment),
+		Callback = function(color)
+			if not color then return end
+			settings.uis.glow = {r = math.floor(color.R * 255 + 0.5), g = math.floor(color.G * 255 + 0.5), b = math.floor(color.B * 255 + 0.5)}
+			StaticApplication.Mobile.paint(state)
+		end})
 	section:Button({Text = "Lock All Buttons", Callback = function()
 		for _, item in StaticApplication.Mobile.buttons do settings.uis.lock[item.key] = true end
 		StaticApplication.Mobile.refresh(state)
