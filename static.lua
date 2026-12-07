@@ -9370,10 +9370,20 @@ function NovaUtility.create(environment, windows, connections, services)
 
 	function utility.setRadius(radius)
 		utility.radiusMult = environment.math.clamp(radius, 0, 2)
-		services.refresh.run("radius", utility.radiusOne, function()
+		utility.radiusToken = (utility.radiusToken or 0) + 1
+		local token, target = utility.radiusToken, utility.radiusMult
+		-- Every UICorner made through utility.new is registered here, including
+		-- on-screen mobile buttons that live outside the menu window.  Refresh
+		-- the full registry instead of only scanning window descendants, or the
+		-- Corner Radius slider silently does nothing for those buttons.
+		environment.task.spawn(function()
+			local started = environment.os.clock()
 			for object in utility.cornerReg do
-				if object.Parent then
-					utility.radiusOne(object)
+				if utility.radiusToken ~= token then return end
+				if object.Parent then utility.radiusOne(object) end
+				if environment.os.clock() - started > 0.03 then
+					environment.task.wait()
+					started = environment.os.clock()
 				end
 			end
 		end)
@@ -16617,8 +16627,15 @@ function NovaSection.createClass(environment, nova)
 		theme.bind(button, "BackgroundColor3", primary and "Accent" or "Surface2")
 		utility.corner(button, 9)
 		local white = environment.Color3.new(1, 1, 1)
-		local stroke = utility.stroke(button, white, 1, 0.9)
-		theme.bind(stroke, "Color", "Glass")
+		local outlineRole = function(tokens)
+			-- Accent-tinted rim, a touch darker than the accent itself.  This
+			-- replaces the old near-black hairline so buttons keep the colour
+			-- the user picked in "Custom accent" without melting into it.
+			return tokens.Accent:Lerp(environment.Color3.new(0, 0, 0), 0.32)
+		end
+		local stroke = utility.stroke(button, white, 1.25, 0.28)
+		theme.bind(stroke, "Color", outlineRole)
+		pcall(function() stroke.LineJoinMode = environment.Enum.LineJoinMode.Round end)
 		local shadow = utility.shadow(button, 0.7, 10, 3, 0)
 		local scale = utility.new("UIScale", {Parent = button})
 		utility.new("UIGradient", {Color = environment.ColorSequence.new(white, environment.Color3.fromRGB(205, 207, 214)), Rotation = 90, Parent = button})
@@ -16666,9 +16683,9 @@ function NovaSection.createClass(environment, nova)
 			confirming = false
 			label.Text = options.Text or "Button"
 			gradient.Enabled = hovering
-			local role = hovering and (primary and "OnAccent" or "Accent") or "Glass"
+			local role = hovering and (primary and "OnAccent" or "Accent") or outlineRole
 			nova.paint(stroke, "Color", role, "Quick")
-			nova.Motion.tween(stroke, "Quick", {Transparency = hovering and (primary and 0.55 or 0.4) or 0.9})
+			nova.Motion.tween(stroke, "Quick", {Transparency = hovering and (primary and 0.35 or 0.22) or 0.28})
 		end
 		button.MouseEnter:Connect(function()
 			if options.Locked then return end
@@ -16680,7 +16697,7 @@ function NovaSection.createClass(environment, nova)
 			if not confirming then
 				gradient.Enabled = true
 				nova.paint(stroke, "Color", primary and "OnAccent" or "Accent", enter)
-				nova.Motion.tween(stroke, enter, {Transparency = primary and 0.55 or 0.4})
+				nova.Motion.tween(stroke, enter, {Transparency = primary and 0.4 or 0.16})
 			end
 			nova.Sound.play("hover", 0.6)
 			if options.Tooltip then window:ShowTip(options.Tooltip) end
@@ -16692,8 +16709,8 @@ function NovaSection.createClass(environment, nova)
 			if not primary then nova.paint(button, "BackgroundColor3", "Surface2", leave) end
 			if shadow then nova.Motion.tween(shadow, leave, {Transparency = 0.75}) end
 			if not confirming then
-				nova.paint(stroke, "Color", "Glass", leave)
-				nova.Motion.tween(stroke, leave, {Transparency = 0.9})
+				nova.paint(stroke, "Color", outlineRole, leave)
+				nova.Motion.tween(stroke, leave, {Transparency = 0.28})
 				environment.task.delay(0.32, function() if not hovering and not confirming then gradient.Enabled = false end end)
 			end
 			nova.Motion.tween(scale, release, {Scale = 1})
@@ -16701,12 +16718,14 @@ function NovaSection.createClass(environment, nova)
 		end)
 		button.MouseButton1Down:Connect(function()
 			if options.Locked then return end
-			nova.Motion.tween(scale, press, {Scale = 0.975})
-			if spot then nova.Motion.tween(spot, press, {ImageTransparency = spotHover - 0.14}) end
+			nova.Motion.tween(scale, press, {Scale = 0.955})
+			if spot then nova.Motion.tween(spot, press, {ImageTransparency = spotHover - 0.18}) end
+			nova.Motion.tween(stroke, press, {Transparency = 0.04})
 		end)
 		button.MouseButton1Up:Connect(function()
 			nova.Motion.tween(scale, release, {Scale = 1})
 			if spot then nova.Motion.tween(spot, release, {ImageTransparency = hovering and spotHover or spotIdle}) end
+			nova.Motion.tween(stroke, release, {Transparency = hovering and 0.16 or 0.28})
 		end)
 		button.MouseButton1Click:Connect(function()
 			if options.Locked then return end
@@ -17822,6 +17841,7 @@ function Translation.create()
 			["Floating · drag back to dock"] = "Откреплено · верни перетаскиванием",
 			["Floss"] = "Флосс",
 			["Flow Aura"] = "Аура: Поток",
+			["Favorite Emote Button"] = "Кнопка эмоции из избранного",
 			["Fly Button"] = "Кнопка полёта",
 			["Fly Method"] = "Метод полёта",
 			["Fly Speed"] = "Скорость полёта",
@@ -30970,13 +30990,11 @@ local GAME_SOUND_LIBRARY = {
 		{"Sword Draw", "rbxassetid://9119742466"}, {"Riser", "rbxassetid://9125805579"},
 		{"8-Bit Riser", "rbxassetid://16480578169"}, {"Cymbal", "rbxassetid://9113966034", 3},
 		{"Party Horn", "rbxassetid://9117240379"}},
-	finish = {{"Cry For Me", "~vic_cryforme"}, {"Sukuna Domain", "~vic_sukuna"}, {"Mystery Track", "~vic_mystery"},
-		{"Chinese Rap Meme", "~vic_chineserap"}, {"Loud Phonk", "~vic_phonk"}, {"Loud Phonk LOL", "~vic_phonklol"},
-		{"Nya Anime", "~vic_nya"},
-		{"Warmhearted New Year's Eve", "rbxassetid://1836013870"}, {"Uplifting New Year's Eve", "rbxassetid://1836013881"},
-		{"New Year's Eve Dream", "rbxassetid://1836013895"}, {"Uplifting New Year's Eve (Instrumental)", "rbxassetid://1836013896"},
-		{"Fast Paced Halloween", "rbxassetid://1836013861"}, {"Halloween Horrors Waltz", "rbxassetid://1836013838"},
-		{"Bouncing Halloween", "rbxassetid://1836013831"}},
+	finish = {{"Hi Roblox 1834", "rbxassetid://137041919303472"}, {"Puzzle 3719", "rbxassetid://111260756910791"},
+		{"Zeus", "rbxassetid://121649876331018"}, {"Cute Snowfall Wave Twelve", "rbxassetid://109188671039189"},
+		{"Fire 3", "rbxassetid://75990499711230"}, {"The Dream Tree", "rbxassetid://102616343336371"},
+		{"Lucky", "rbxassetid://122655297602541"}, {"Bad Hardtekk", "rbxassetid://90851490275942"},
+		{"Puzzle 69471", "rbxassetid://140095226987693"}, {"Anwave 724", "rbxassetid://81771642499583"}},
 }
 
 local GAME_WIN_RESULTS = {
@@ -47115,38 +47133,170 @@ function AvatarSkins.applySaved(state, saved)
 	return false
 end
 
-function AvatarSkins.showVictoryPreview(state)
-	local model = state.model
-	if not model or not model.Parent then return end
+function AvatarSkins.victoryCandidates(state)
 	local context, environment = state.context, state.context.environment
-	if state.victoryGui and state.victoryGui.Parent then state.victoryGui:Destroy() end
-	local ok, gui = pcall(function()
-		local parent = context.parent or context.player:FindFirstChildOfClass("PlayerGui")
-		local screen = environment.Instance.new("ScreenGui")
-		screen.Name, screen.ResetOnSpawn, screen.IgnoreGuiInset = "StaticVictorySkin", false, true
-		screen.DisplayOrder, screen.Parent = 80, parent
-		local frame = environment.Instance.new("ViewportFrame")
-		frame.Name, frame.AnchorPoint = "Preview", environment.Vector2.new(0, 1)
-		frame.Position, frame.Size = environment.UDim2.new(0, 24, 1, -24), environment.UDim2.fromOffset(240, 320)
-		frame.BackgroundTransparency, frame.BorderSizePixel = 1, 0
-		frame.Parent = screen
-		local world = environment.Instance.new("WorldModel")
-		world.Parent = frame
-		local clone = model:Clone()
-		clone.Parent = world
-		for _, part in clone:GetDescendants() do
-			if part:IsA("BasePart") then part.Anchored = true end
+	local player = context.player
+	local playerGui = player and player:FindFirstChildOfClass("PlayerGui")
+	if not playerGui then return {} end
+	local names = {tostring(player.Name), tostring(player.DisplayName)}
+	local list = {}
+	local function matches(model)
+		if model:GetAttribute("StaticVictoryClone") == true then return false end
+		for _, name in ipairs(names) do
+			if string.lower(tostring(model.Name)) == string.lower(name) then return true end
 		end
-		pcall(function() clone:PivotTo(environment.CFrame.new(0, 0, 0)) end)
-		local camera = environment.Instance.new("Camera")
-		camera.CFrame = environment.CFrame.lookAt(environment.Vector3.new(0, 1.4, -6), environment.Vector3.new(0, 1.1, 0))
-		camera.Parent, frame.CurrentCamera = frame, camera
-		return screen
-	end)
-	if not ok or not gui then return end
-	state.victoryGui = gui
-	environment.task.delay(10, function()
-		if state.victoryGui == gui then state.victoryGui = nil; pcall(function() gui:Destroy() end) end
+		for _, key in ipairs({"PlayerName", "Player", "Owner"}) do
+			local value = model:GetAttribute(key)
+			if value ~= nil then
+				for _, name in ipairs(names) do
+					if string.lower(tostring(value)) == string.lower(name) then return true end
+				end
+			end
+		end
+		local humanoid = model:FindFirstChildOfClass("Humanoid")
+		if humanoid and humanoid.DisplayName ~= "" then
+			for _, name in ipairs(names) do
+				if string.lower(tostring(humanoid.DisplayName)) == string.lower(name) then return true end
+			end
+		end
+		for _, object in model:GetDescendants() do
+			if object:IsA("ObjectValue") and object.Value == player then return true end
+			if object:IsA("StringValue") then
+				for _, name in ipairs(names) do
+					if string.lower(tostring(object.Value)) == string.lower(name) then return true end
+				end
+			end
+		end
+		return false
+	end
+	for _, viewport in playerGui:GetDescendants() do
+		if not viewport:IsA("ViewportFrame") then continue end
+		local screen = viewport:FindFirstAncestorOfClass("ScreenGui")
+		if not screen or screen.Name == "StaticVictorySkin" or screen.Name == "StaticMobileBtns" then continue end
+		local guiName = string.lower(tostring(screen.Name))
+		local likely = string.find(guiName, "victory", 1, true) ~= nil or string.find(guiName, "winner", 1, true) ~= nil
+			or string.find(guiName, "result", 1, true) ~= nil or string.find(guiName, "win", 1, true) ~= nil
+			or string.find(guiName, "round", 1, true) ~= nil or string.find(guiName, "end", 1, true) ~= nil
+		if not likely then
+			for _, object in screen:GetDescendants() do
+				if object:IsA("TextLabel") then
+					local text = string.lower(tostring(object.Text or ""))
+					if string.find(text, "victory", 1, true) or string.find(text, "winner", 1, true) or string.find(text, "you won", 1, true)
+						or string.find(text, "win", 1, true) then
+						likely = true
+						break
+					end
+				end
+			end
+		end
+		if not likely then continue end
+		local model
+		local world = viewport:FindFirstChildOfClass("WorldModel")
+		local search = world or viewport
+		if search:IsA("Model") and search:FindFirstChildOfClass("Humanoid") then model = search end
+		if not model then
+			for _, object in viewport:GetDescendants() do
+				if object:IsA("Model") and object:FindFirstChildOfClass("Humanoid") and object:FindFirstChild("HumanoidRootPart")
+					and object.Name ~= "StaticSkin" then
+					model = object
+					break
+				end
+			end
+		end
+		if not model then continue end
+		table.insert(list, {model = model, viewport = viewport, matched = matches(model), likely = likely})
+	end
+	return list
+end
+
+function AvatarSkins.replaceVictoryModel(state, candidate)
+	local original = candidate and candidate.model
+	local source = state.model
+	if not original or not original.Parent or not source or not source.Parent then return false end
+	local environment = state.context.environment
+	local clone = source:Clone()
+	clone.Name = original.Name
+	clone:SetAttribute("StaticVictoryClone", true)
+	local hasJoints = false
+	for _, object in clone:GetDescendants() do
+		if object:IsA("Motor6D") or object:IsA("AnimationConstraint") then hasJoints = true; break end
+	end
+	for _, object in clone:GetDescendants() do
+		if object:IsA("BaseScript") then
+			object:Destroy()
+		elseif object:IsA("BasePart") then
+			object.CanCollide, object.CanQuery, object.CanTouch, object.Massless = false, false, false, true
+			object.Anchored = not hasJoints
+		end
+	end
+	local humanoid = clone:FindFirstChildOfClass("Humanoid")
+	if humanoid then pcall(function()
+		humanoid.DisplayDistanceType = environment.Enum.HumanoidDisplayDistanceType.None
+		humanoid.HealthDisplayType = environment.Enum.HumanoidHealthDisplayType.AlwaysOff
+		humanoid.BreakJointsOnDeath = false
+	end) end
+	local root = clone:FindFirstChild("HumanoidRootPart")
+	if root then root.Anchored, root.Transparency = true, 1 end
+	local originalCFrame, originalSize = original:GetBoundingBox()
+	local cloneCFrame, cloneSize = clone:GetBoundingBox()
+	if originalSize.Y > 0.01 and cloneSize.Y > 0.01 then
+		local factor = math.clamp(originalSize.Y / cloneSize.Y, 0.5, 2.0)
+		if math.abs(factor - 1) > 0.02 then
+			pcall(function() clone:ScaleTo(clone:GetScale() * factor) end)
+		end
+	end
+	-- Copy the exact joint pose used by the real victory-screen character so
+	-- the custom skin does not freeze in a T-pose.
+	local originalMotors = {}
+	for _, object in original:GetDescendants() do
+		if object:IsA("Motor6D") or object:IsA("AnimationConstraint") then originalMotors[object.Name] = object end
+	end
+	for _, object in clone:GetDescendants() do
+		if (object:IsA("Motor6D") or object:IsA("AnimationConstraint")) and originalMotors[object.Name] then
+			pcall(function() object.Transform = originalMotors[object.Name].Transform end)
+		end
+	end
+	clone:PivotTo(original:GetPivot())
+	local fittedCFrame, fittedSize = clone:GetBoundingBox()
+	-- Sit the clone exactly on the same feet level and centre it on the same
+	-- spot as the real victory-screen character.
+	clone:PivotTo(clone:GetPivot() + environment.Vector3.new(
+		originalCFrame.Position.X - fittedCFrame.Position.X,
+		(originalCFrame.Position.Y - originalSize.Y * 0.5) - (fittedCFrame.Position.Y - fittedSize.Y * 0.5),
+		originalCFrame.Position.Z - fittedCFrame.Position.Z))
+	clone.Parent = original.Parent
+	original:Destroy()
+	return true
+end
+
+function AvatarSkins.showVictoryPreview(state)
+	if state.victoryBusy then return end
+	state.victoryBusy = true
+	local environment = state.context.environment
+	environment.task.spawn(function()
+		for _ = 1, 30 do
+			if not state.alive or not state.model or not state.model.Parent then break end
+			local ok, candidates = pcall(AvatarSkins.victoryCandidates, state)
+			if not ok or type(candidates) ~= "table" then break end
+			local pick
+			for _, candidate in ipairs(candidates) do
+				if candidate.matched and candidate.likely then pick = candidate; break end
+			end
+			if not pick then
+				for _, candidate in ipairs(candidates) do
+					if candidate.matched then pick = candidate; break end
+				end
+			end
+			if not pick and state.victoryOwner then
+				for _, candidate in ipairs(candidates) do
+					if candidate.likely then pick = candidate; break end
+				end
+				if not pick and #candidates == 1 then pick = candidates[1] end
+			end
+			if pick then pcall(AvatarSkins.replaceVictoryModel, state, pick) end
+			environment.task.wait(0.2)
+		end
+		state.victoryBusy = false
 	end)
 end
 
@@ -47159,7 +47309,44 @@ function AvatarSkins.install(context, config, save)
 		local gameplay = remotes and remotes:WaitForChild("Gameplay", 30)
 		local victory = gameplay and gameplay:WaitForChild("VictoryScreen", 30)
 		if not victory or not state.alive then return end
-		context.connect(victory.OnClientEvent, function()
+		context.connect(victory.OnClientEvent, function(...)
+			state.victoryOwner = false
+			local role, winner
+			local args, count = {...}, select("#", ...)
+			for index = 1, count do
+				local value = args[index]
+				local isPlayer = false
+				if type(value) == "userdata" then
+					local ok = pcall(function() isPlayer = value:IsA("Player") end)
+					if ok and isPlayer then winner = value end
+				end
+				if not isPlayer then
+					local label = string.lower(tostring(value or ""))
+					if label == "murderer" or label == "murder" or label == "sheriff" or label == "sherif" then role = label end
+				end
+			end
+			if winner and winner ~= state.context.player then return end
+			local owner = winner == state.context.player
+			if not owner then
+				local player = state.context.player
+				for index = 1, count do
+					local value = args[index]
+					if type(value) == "string" and player then
+						local lower = string.lower(value)
+						if lower == string.lower(tostring(player.Name)) or lower == string.lower(tostring(player.DisplayName)) then owner = true; break end
+					end
+				end
+			end
+			state.victoryOwner = owner
+			if not role then
+				local player, roles = state.context.player, state.context.roles
+				if type(roles) == "function" and player then
+					local data
+					pcall(function() data = roles()[player.Name] end)
+					if data and (data.Role == "Murderer" or data.Role == "Sheriff") then role = data.Role end
+				end
+			end
+			if not role then return end
 			context.environment.task.wait(0.25)
 			if state.alive and state.model then pcall(AvatarSkins.showVictoryPreview, state) end
 		end)
@@ -48139,7 +48326,7 @@ function AnimationFeature.favoriteControls(state)
 	section:Header("Favorites")
 	local selected
 	local dropdown = section:Dropdown({Text = "Favorites", Options = {}, Default = "", NoSave = true,
-		Callback = function(value) selected = value end})
+		Callback = function(value) selected = value; state.favoriteSelected = value end})
 	state.favRefresh = function()
 		local options = {}
 		for id, entry in state.config.favorites do
@@ -48149,7 +48336,16 @@ function AnimationFeature.favoriteControls(state)
 		end
 		table.sort(options, function(first, second) return first.label < second.label end)
 		dropdown.SetOptions(options)
-		selected = options[1] and options[1].code or nil
+		-- Keep the favorite the player explicitly picked instead of snapping
+		-- back to the first entry every time the list refreshes.  The mobile
+		-- Emote button follows this exact selection.
+		local keep = state.favoriteSelected
+		if keep and state.config.favorites[keep] then
+			selected = keep
+		else
+			selected = options[1] and options[1].code or nil
+		end
+		state.favoriteSelected = selected
 		if selected then dropdown.SetSilent(selected) end
 	end
 	section:Button({Text = "Apply", Callback = function()
@@ -48334,6 +48530,23 @@ StaticApplication.Mobile = {}
 function StaticApplication.Mobile.action(state, key)
 	local context, settings = state.context, state.context.configuration
 	local globals = context.environment.getgenv()
+	if key == "emote" then
+		local animations = globals.__staticFA
+		if type(animations) ~= "table" or not animations.config then return end
+		local favorites = animations.config.favorites or {}
+		local selected = animations.favoriteSelected
+		local entry = selected and favorites[selected]
+		if type(entry) ~= "table" or entry.kind ~= "emote" then
+			selected, entry = nil, nil
+			for id, value in favorites do
+				if type(value) == "table" and value.kind == "emote" then selected, entry = id, value; break end
+			end
+		end
+		if selected and entry and type(animations.applyEmote) == "function" then
+			pcall(animations.applyEmote, selected, entry.name)
+		end
+		return
+	end
 	if key == "fly" then settings.fly.on = not settings.fly.on; return end
 	if key == "bhop" then settings.bhop = not settings.bhop; return end
 	if key == "antifling" then settings.antiFling = not settings.antiFling; return end
@@ -48429,6 +48642,7 @@ StaticApplication.Mobile.buttons = {
 	{key = "anticoins", text = "Anti Coin Button", label = "A-COIN", x = 4, y = 0},
 	{key = "camclip", text = "Camera Noclip Button", label = "CAM", x = 4, y = 1},
 	{key = "xray", text = "X-Ray Button", label = "XRAY", x = 4, y = 2},
+	{key = "emote", text = "Favorite Emote Button", label = "EMOTE", x = 4, y = -1},
 }
 
 function StaticApplication.Mobile.refresh(state)
@@ -48469,8 +48683,10 @@ function StaticApplication.Mobile.refresh(state)
 		if dressing then
 			dressing.gradient.Enabled = design == "Glass"
 			dressing.rim.Enabled = true
-			dressing.rim.Color = StaticApplication.Mobile.outlineColor(button.BackgroundColor3, environment)
-			dressing.rim.Transparency = 0.12
+			local accent = context.nova and context.nova.Theme and context.nova.Theme.tokens and context.nova.Theme.tokens.Accent
+				or environment.Color3.fromRGB(66, 135, 245)
+			dressing.rim.Color = StaticApplication.Mobile.outlineColor(accent, environment)
+			dressing.rim.Transparency = 0.22
 		end
 		button.TextColor3 = environment.Color3.fromRGB(255, 255, 255)
 		button.Text = item.label .. (style.lock[item.key] and " 🔒" or "")
@@ -48486,10 +48702,37 @@ function StaticApplication.Mobile.highlight(settings, environment)
 end
 
 function StaticApplication.Mobile.outlineColor(color, environment)
-	local r = math.floor(math.clamp(color.R * 0.52, 0, 255) + 0.5)
-	local g = math.floor(math.clamp(color.G * 0.52, 0, 255) + 0.5)
-	local b = math.floor(math.clamp(color.B * 0.52, 0, 255) + 0.5)
-	return environment.Color3.fromRGB(r, g, b)
+	-- A darker version of the chosen accent (not the button fill), so the rim
+	-- always reads as part of the same palette without matching the fill.
+	local function channel(value)
+		return math.floor(math.clamp(value * 0.68, 0, 255) + 0.5)
+	end
+	return environment.Color3.fromRGB(channel(color.R * 255), channel(color.G * 255), channel(color.B * 255))
+end
+
+function StaticApplication.Mobile.pulse(state, key)
+	local context, environment = state.context, state.context.environment
+	local nova, scale, rim = context.nova, state.scales[key], state.glass and state.glass[key] and state.glass[key].rim
+	if not nova then return end
+	state.pulseToken[key] = (state.pulseToken[key] or 0) + 1
+	local token = state.pulseToken[key]
+	local easing, direction = environment.Enum.EasingStyle, environment.Enum.EasingDirection
+	if scale then
+		scale.Scale = 1
+		nova.Motion.tween(scale, environment.TweenInfo.new(0.09, easing.Quad, direction.Out), {Scale = 1.075})
+	end
+	if rim then
+		local accent = nova.Theme and nova.Theme.tokens and nova.Theme.tokens.Accent or environment.Color3.fromRGB(66, 135, 245)
+		rim.Color = StaticApplication.Mobile.outlineColor(accent, environment)
+		nova.Motion.tween(rim, environment.TweenInfo.new(0.08, easing.Quad, direction.Out), {Transparency = 0.02, Thickness = 1.8})
+	end
+	environment.task.delay(0.1, function()
+		if state.pulseToken[key] ~= token then return end
+		if scale and scale.Parent then nova.Motion.tween(scale, environment.TweenInfo.new(0.22, easing.Quint, direction.Out), {Scale = 1}) end
+		if rim and rim.Parent then
+			nova.Motion.tween(rim, environment.TweenInfo.new(0.28, easing.Sine, direction.Out), {Transparency = 0.22, Thickness = 1.35})
+		end
+	end)
 end
 
 function StaticApplication.Mobile.button(state, item)
@@ -48500,7 +48743,7 @@ function StaticApplication.Mobile.button(state, item)
 	-- The global corner-radius setting multiplies this fixed base.  It is not
 	-- derived from the button size, so resizing a button never changes how
 	-- round its corners look.
-	state.corners[item.key] = context.create("UICorner", {CornerRadius = environment.UDim.new(0, 9)}, button)
+	state.corners[item.key] = context.corner(button, 12)
 	-- Liquid-glass dressing: a soft white sheen gradient plus a bright rim.
 	-- Cheap gradients only, no blur — shown in Glass mode, hidden otherwise.
 	local gradient = context.create("UIGradient", {Rotation = 90, Enabled = false}, button)
@@ -48512,16 +48755,20 @@ function StaticApplication.Mobile.button(state, item)
 		environment.NumberSequenceKeypoint.new(0, 0.16),
 		environment.NumberSequenceKeypoint.new(0.45, 0.5),
 		environment.NumberSequenceKeypoint.new(1, 0.88)})
-	local rim = context.create("UIStroke", {Thickness = 1.4, Color = environment.Color3.fromRGB(16, 16, 18),
-		Transparency = 0.12, ApplyStrokeMode = environment.Enum.ApplyStrokeMode.Border, Enabled = true}, button)
+	local rim = context.create("UIStroke", {Thickness = 1.35, Color = environment.Color3.fromRGB(16, 16, 18),
+		Transparency = 0.22, ApplyStrokeMode = environment.Enum.ApplyStrokeMode.Border, Enabled = true}, button)
+	pcall(function() rim.LineJoinMode = environment.Enum.LineJoinMode.Round end)
+	local scale = context.create("UIScale", {Scale = 1}, button)
 	state.glass[item.key] = {gradient = gradient, rim = rim}
+	state.scales[item.key] = scale
 	local current, origin, start, moved, doubleTap, lastTime, lastPosition
 	context.connect(button.InputBegan, function(input)
 		local kind = input.UserInputType
 		if kind ~= environment.Enum.UserInputType.Touch and kind ~= environment.Enum.UserInputType.MouseButton1 then return end
 		if current then return end
 		current, origin, start, moved = input, input.Position, button.Position, false
-		state.flash[item.key] = environment.os.clock() + 0.35
+		state.flash[item.key] = environment.os.clock() + 0.18
+		StaticApplication.Mobile.pulse(state, item.key)
 		local point = environment.Vector2.new(input.Position.X, input.Position.Y)
 		doubleTap = context.configuration.uis.dtap == true and lastTime ~= nil and environment.os.clock() - lastTime < 0.33
 			and (point - lastPosition).Magnitude < 48
@@ -48555,7 +48802,9 @@ function StaticApplication.Mobile.button(state, item)
 			return
 		end
 		lastTime, lastPosition = environment.os.clock(), environment.Vector2.new(input.Position.X, input.Position.Y)
-		state.flash[item.key] = environment.os.clock() + 0.35
+		-- One-shot actions get a very short flash (a tap of colour), while
+		-- toggles keep their selected state after the release animation.
+		state.flash[item.key] = environment.os.clock() + 0.18
 		if item.key ~= "shot" and item.key ~= "autogun" then StaticApplication.Mobile.action(state, item.key) end
 	end)
 	return button
@@ -48589,16 +48838,30 @@ function StaticApplication.Mobile.paint(state)
 		local idle = design == "Glass" and environment.Color3.fromRGB(198, 206, 222)
 			or design == "Compact" and (tokens and tokens.Accent or environment.Color3.fromRGB(28, 28, 32))
 			or environment.Color3.fromRGB(28, 28, 32)
-		local signature = tostring(selected) .. tostring(unavailable) .. tostring(design) .. tostring(idle) .. tostring(flash)
+		local activeColor = StaticApplication.Mobile.highlight(settings, environment)
+		local signature = tostring(selected) .. tostring(unavailable) .. tostring(design) .. tostring(idle)
+			.. tostring(flash) .. tostring(activeColor)
 		if state.painted[item.key] == signature then continue end
 		state.painted[item.key] = signature
-		local activeColor = StaticApplication.Mobile.highlight(settings, environment)
 		local color = (selected or flash) and activeColor or idle
-		button.BackgroundColor3 = color
+		local nova = context.nova
+		if nova then
+			nova.Motion.tween(button, environment.TweenInfo.new(0.16, environment.Enum.EasingStyle.Quad, environment.Enum.EasingDirection.Out),
+				{BackgroundColor3 = color})
+		else
+			button.BackgroundColor3 = color
+		end
 		button.TextTransparency = unavailable and 0.55 or 0
 		local dressing = state.glass and state.glass[item.key]
 		if dressing and dressing.rim then
-			dressing.rim.Color = StaticApplication.Mobile.outlineColor(color, environment)
+			local accent = tokens and tokens.Accent or activeColor
+			local rimColor = StaticApplication.Mobile.outlineColor(accent, environment)
+			if nova then
+				nova.Motion.tween(dressing.rim, environment.TweenInfo.new(0.16, environment.Enum.EasingStyle.Quad, environment.Enum.EasingDirection.Out),
+					{Color = rimColor})
+			else
+				dressing.rim.Color = rimColor
+			end
 		end
 	end
 end
@@ -48672,7 +48935,7 @@ function StaticApplication.Mobile.install(context)
 	settings.uis.lock = type(settings.uis.lock) == "table" and settings.uis.lock or {}
 	if settings.uis.style ~= "Static" and settings.uis.style ~= "Glass" and settings.uis.style ~= "Compact" then settings.uis.style = "Static" end
 	if type(settings.uis.glow) ~= "table" then settings.uis.glow = {r = 66, g = 135, b = 245} end
-	local state = {context = context, buttons = {}, painted = {}, corners = {}, glass = {}, flash = {}}
+	local state = {context = context, buttons = {}, painted = {}, corners = {}, glass = {}, flash = {}, scales = {}, pulseToken = {}}
 	local environment, section = context.environment, context.section
 	state.gui = context.create("ScreenGui", {Name = "StaticMobileBtns", ResetOnSpawn = false, IgnoreGuiInset = true,
 		ZIndexBehavior = environment.Enum.ZIndexBehavior.Sibling, DisplayOrder = 9999}, context.parent)
@@ -48719,7 +48982,7 @@ function StaticApplication.Mobile.install(context)
 	environment.task.spawn(function()
 		while context.isAlive() do
 			pcall(StaticApplication.Mobile.paint, state)
-			environment.task.wait(0.25)
+			environment.task.wait(0.1)
 		end
 	end)
 	return state, function()
@@ -48967,14 +49230,30 @@ function StaticApplication.Trolly.build(state)
 	local red, dark = environment.Color3.fromRGB(174, 29, 47), environment.Color3.fromRGB(41, 44, 57)
 	description.TorsoColor, description.LeftArmColor, description.RightArmColor = red, red, red
 	description.LeftLegColor, description.RightLegColor = dark, dark
+	-- Use real Roblox avatar assets instead of hand-built texture-less parts:
+	-- the original Troll Face head (a proper 3D accessory), a clean Santa hat
+	-- and beard, and classic Santa shirt/pants textures.  This keeps the NPC
+	-- looking like an actual avatar instead of a pile of coloured cylinders.
+	description.HatAccessory = "78557106937297,92218743803810"
+	description.FaceAccessory = "127541854600653"
+	description.Shirt, description.Pants = 8347030911, 15352287630
 
 	local function createModel()
 		return context.players:CreateHumanoidModelFromDescription(description, environment.Enum.HumanoidRigType.R15)
 	end
 	local ok, model = pcall(createModel)
 	if not ok or not model then
-		description.HatAccessory, description.BackAccessory = "", ""
-		description.ShouldersAccessory, description.WaistAccessory = "", ""
+		-- First retry keeps the 3D Troll Face head and drops only the optional
+		-- Santa clothing/beard, so a single unavailable clothing asset cannot
+		-- turn the NPC back into a flat decal face.
+		description.HatAccessory = "78557106937297"
+		description.FaceAccessory, description.BackAccessory, description.ShouldersAccessory, description.WaistAccessory = "", "", "", ""
+		description.Shirt, description.Pants = 0, 0
+		ok, model = pcall(createModel)
+	end
+	if not ok or not model then
+		description.HatAccessory, description.FaceAccessory = "", ""
+		description.BackAccessory, description.ShouldersAccessory, description.WaistAccessory = "", "", ""
 		description.Shirt, description.Pants = 0, 0
 		ok, model = pcall(createModel)
 	end
@@ -48996,18 +49275,27 @@ function StaticApplication.Trolly.build(state)
 	end
 	root.Anchored = true
 
-	local face, hats = nil, {}
+	local face, hats, entries = nil, {}, {}
 	for _, accessory in ipairs(model:GetChildren()) do
 		if not accessory:IsA("Accessory") or accessory.AccessoryType ~= environment.Enum.AccessoryType.Hat then continue end
 		local handle = accessory:FindFirstChild("Handle")
 		if not handle then continue end
-		local size = handle.Size.X * handle.Size.Y * handle.Size.Z
-		if not face or size > face.Size.X * face.Size.Y * face.Size.Z then
-			if face then table.insert(hats, face) end
-			face = handle
-			continue
+		table.insert(entries, {handle = handle, size = handle.Size.X * handle.Size.Y * handle.Size.Z,
+			label = string.lower(tostring(accessory.Name) .. " " .. tostring(handle.Name))})
+	end
+	-- The Troll Face is the head, not a hat on top of a hat.  Find it by name
+	-- first and fall back to the biggest hat handle only if the asset has an
+	-- unexpected name at runtime.
+	for _, entry in ipairs(entries) do
+		if string.find(entry.label, "troll", 1, true) then face = entry.handle; break end
+	end
+	if not face then
+		for _, entry in ipairs(entries) do
+			if not face or entry.size > face.Size.X * face.Size.Y * face.Size.Z then face = entry.handle end
 		end
-		table.insert(hats, handle)
+	end
+	for _, entry in ipairs(entries) do
+		if entry.handle ~= face then table.insert(hats, entry.handle) end
 	end
 	for _, child in ipairs(head:GetChildren()) do
 		if child:IsA("Decal") then child:Destroy() end
@@ -49026,29 +49314,12 @@ function StaticApplication.Trolly.build(state)
 		StaticApplication.Trolly.create(state, "WeldConstraint", {Part0 = face, Part1 = head}, face)
 	end
 
-	local white = environment.Color3.fromRGB(246, 245, 244)
-	local function garment(name, target, offset, size, color, shape, rotation)
-		if not target then return end
-		local piece = StaticApplication.Trolly.create(state, "Part", {Name = name, Size = size, Color = color,
-			Shape = shape, Material = environment.Enum.Material.Fabric, CanCollide = false, CanQuery = false,
-			CanTouch = false, Massless = true, CastShadow = false}, model)
-		piece.CFrame = target.CFrame * environment.CFrame.new(offset) * (rotation or environment.CFrame.new())
-		StaticApplication.Trolly.create(state, "WeldConstraint", {Part0 = target, Part1 = piece}, piece)
-	end
-	local vec, partType = environment.Vector3.new, environment.Enum.PartType
-	local brim = face.Size.Y * 0.5 + 0.04
-	garment("SantaBrim", face, vec(0, brim, 0), vec(0.19, face.Size.X * 0.94, face.Size.Z * 1.16), white, partType.Cylinder,
-		environment.CFrame.Angles(0, 0, math.pi * 0.5))
-	garment("SantaCap", face, vec(0.13, brim + 0.28, 0), vec(face.Size.X * 0.8, 0.66, face.Size.Z), red, partType.Ball,
-		environment.CFrame.Angles(0, 0, -0.35))
-	garment("SantaPom", face, vec(face.Size.X * 0.40, brim + 0.45, 0), vec(0.28, 0.28, 0.28), white, partType.Ball)
-	local torso = model:FindFirstChild("UpperTorso")
-	if torso then
-		garment("CoatTrim", torso, vec(0, 0, -torso.Size.Z * 0.51), vec(0.13, torso.Size.Y, 0.06), white, partType.Block)
-		garment("SantaBelt", torso, vec(0, -torso.Size.Y * 0.38, 0), vec(torso.Size.X * 1.02, 0.15, torso.Size.Z * 1.08), dark, partType.Block)
-	end
-
 	local headAttachment, faceAttachment = head:FindFirstChild("HatAttachment"), face:FindFirstChild("HatAttachment")
+	if not faceAttachment then
+		faceAttachment = environment.Instance.new("Attachment")
+		faceAttachment.Name, faceAttachment.Position, faceAttachment.Parent = "HatAttachment",
+			environment.Vector3.new(0, face.Size.Y * 0.5, 0), face
+	end
 	for _, hat in ipairs(hats) do
 		local attachment = hat:FindFirstChild("HatAttachment")
 		if not headAttachment or not faceAttachment or not attachment then continue end
@@ -54327,7 +54598,7 @@ function StaticApplication.create(environment, parent, versions)
 		roles = roles, window = window, translation = translation, section = teleportTab})
 	local animations = StaticTab.create(environment, hub, "Free anims", "person-running", context)
 	local animationState, stopAnimations = AnimationFeature.install({environment = environment, http = http, section = animations,
-		player = players.LocalPlayer, players = players, avatar = game:GetService("AvatarEditorService"),
+		player = players.LocalPlayer, players = players, roles = roles, avatar = game:GetService("AvatarEditorService"),
 		assetService = game:GetService("AssetService"), storage = game:GetService("ReplicatedStorage"), workspace = workspace,
 		runService = runService, window = window, translation = translation, connect = connect, setters = context.setters})
 	AnimationFeature.controls(animationState)
